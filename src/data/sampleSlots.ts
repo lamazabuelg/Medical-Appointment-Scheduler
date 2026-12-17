@@ -21,6 +21,7 @@ export const defaultPreferences: UserPreferences = {
   preferredDoctor: "any", // "Cualquier Profesional" por defecto
   modality: "presencial", // Presencial en HUSI
   minDaysEarlier: 1,
+  minDate: "", // Sin límite de fecha mínima por defecto (opcional)
   maxDate: "", // Sin límite de fecha máxima por defecto para no filtrar cupos válidos
   specialty: "Todas las Especialidades Mapeadas",
   pollingIntervalMinutes: 5,

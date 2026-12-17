@@ -58,12 +58,35 @@ class HusiConfig:
         self.doc_num = (cli_args.doc_num if cli_args and cli_args.doc_num else None) or os.environ.get("HUSI_DOC_NUM", "")
         self.password = (cli_args.password if cli_args and cli_args.password else None) or os.environ.get("HUSI_PASSWORD", "")
         
+        # Modo de ejecución ('reschedule', 'monitor', 'dry-run')
+        self.mode = (cli_args.mode if cli_args and getattr(cli_args, "mode", None) else None) or os.environ.get("HUSI_MODE", "reschedule").strip().lower()
+
         # Criterios de reprogramación (por defecto 'any' para máxima oportunidad de adelanto)
         self.preferred_time = (cli_args.time if cli_args and cli_args.time else None) or os.environ.get("PREFERENCIA_HORARIO", "any").lower() # morning, afternoon, any
         self.preferred_doctor = (cli_args.doctor if cli_args and cli_args.doctor else None) or os.environ.get("PREFERENCIA_DOCTOR", "any") # same_doctor, any, o nombre del profesional
         self.modality = (cli_args.modality if cli_args and cli_args.modality else None) or os.environ.get("MODALIDAD", "presencial").lower() # presencial, virtual, any
         self.min_days_earlier = int(os.environ.get("MIN_DAYS_EARLIER", "1"))
-        self.max_date = os.environ.get("FECHA_MAXIMA", "").strip()
+        self.min_date = (cli_args.min_date if cli_args and getattr(cli_args, "min_date", None) else None) or os.environ.get("FECHA_MINIMA", "").strip()
+        self.max_date = (cli_args.max_date if cli_args and getattr(cli_args, "max_date", None) else None) or os.environ.get("FECHA_MAXIMA", "").strip()
+
+        # Filtro opcional de servicios activos a monitorear/reprogramar (vacío = todas las citas activas)
+        raw_filter = os.environ.get("TARGET_SERVICE_FILTER", "").strip()
+        self.target_service_filter = [s.strip().lower() for s in raw_filter.split(",") if s.strip()]
+
+        # Agendamiento opcional de citas nuevas (ej. servicios con orden pendiente)
+        self.auto_book_new_appointments = os.environ.get("AUTO_BOOK_NEW_APPOINTMENTS", "false").strip().lower() in ("1", "true", "yes", "si")
+        self.new_appointment_max_date = os.environ.get("NEW_APPOINTMENT_MAX_DATE", "").strip() or self.max_date
+        self.medical_order_number = os.environ.get("MEDICAL_ORDER_NUMBER", "").strip()
+        self.medical_order_date = os.environ.get("MEDICAL_ORDER_DATE", "").strip()
+        self.new_appointment_targets = []
+        raw_targets = os.environ.get("NEW_APPOINTMENT_TARGETS", "").strip()
+        if raw_targets:
+            try:
+                parsed_targets = json.loads(raw_targets)
+                if isinstance(parsed_targets, list):
+                    self.new_appointment_targets = [t for t in parsed_targets if isinstance(t, dict) and t.get("serviceID") and t.get("specialtyID")]
+            except Exception as e:
+                print(f"[Aviso] NEW_APPOINTMENT_TARGETS no es un JSON válido: {e}", file=sys.stderr)
 
         # Frecuencia de sondeo
         self.polling_interval_minutes = int(cli_args.interval if cli_args and cli_args.interval else os.environ.get("POLLING_INTERVAL_MINUTES", "5"))
@@ -92,6 +115,22 @@ class HusiScraperAgent:
         self.patient_name = None
         self.patient_id = None
 
+    def _request_json(self, req, timeout=15, retries=3):
+        """Ejecuta una petición HTTP con reintentos ante fallos transitorios de red/DNS (no reintenta HTTP 4xx/5xx)."""
+        last_err = None
+        for attempt in range(retries):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="ignore")
+                    return json.loads(raw) if raw.strip() else {}
+            except urllib.error.HTTPError:
+                raise
+            except Exception as e:
+                last_err = e
+                if attempt < retries - 1:
+                    time.sleep(2)
+        raise last_err
+
     def autenticar(self):
         url = f"{self.config.base_url}/token"
         payload = {
@@ -110,14 +149,70 @@ class HusiScraperAgent:
             }
         )
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                self.token = data.get("access_token")
-                return True, "Autenticación exitosa en servidor HUSI"
+            resp_data = self._request_json(req, timeout=15)
+            self.token = resp_data.get("access_token")
+            return True, "Autenticación exitosa en servidor HUSI"
         except urllib.error.HTTPError as e:
-            return False, f"HTTP Error {e.code}: {e.read().decode('utf-8')}"
+            return False, f"HTTP Error {e.code}: {e.read().decode('utf-8', errors='ignore')}"
         except Exception as e:
             return False, f"Error de red al conectar a HUSI: {str(e)}"
+
+    def obtener_perfil_paciente(self):
+        """Consulta el perfil del usuario autenticado para obtener patientID y nombre si aún faltan."""
+        if not self.token:
+            return
+        url = f"{self.config.base_url}/paciente/user/current/"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) HUSI-Agent/2.0"
+            }
+        )
+        try:
+            data = self._request_json(req, timeout=12)
+            if isinstance(data, dict):
+                if not self.patient_id:
+                    self.patient_id = data.get("userID") or data.get("patientID") or data.get("id")
+                if not self.patient_name:
+                    full_name = data.get("fullName") or data.get("name") or ""
+                    if not full_name and data.get("firstName"):
+                        full_name = " ".join(filter(None, [data.get("firstName"), data.get("lastName")]))
+                    if full_name:
+                        self.patient_name = full_name
+        except Exception as e:
+            print(f"[Scraper] Aviso al consultar perfil del paciente: {e}", file=sys.stderr)
+
+    def obtener_plan_paciente(self, citas_activas):
+        """Obtiene el planID real del paciente desde citas activas o históricas."""
+        for c in (citas_activas or []):
+            if c.get("planID"):
+                return c.get("planID")
+        if not self.token:
+            return None
+        now_ts = int(datetime.now().timestamp() * 1000)
+        url = f"{self.config.base_url}/api/appointment?getActiveStates=false&size=10&_t={now_ts}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) HUSI-Agent/2.0"
+            }
+        )
+        try:
+            data = self._request_json(req, timeout=12)
+            for c in data.get("data", []):
+                if not self.patient_id and c.get("patientID"):
+                    self.patient_id = c.get("patientID")
+                if not self.patient_name and c.get("patient"):
+                    self.patient_name = c.get("patient")
+                if c.get("planID"):
+                    return c.get("planID")
+        except Exception as e:
+            print(f"[Scraper] Aviso al obtener planID histórico: {e}", file=sys.stderr)
+        return None
 
     def obtener_citas_activas(self):
         if not self.token:
@@ -145,63 +240,64 @@ class HusiScraperAgent:
             }
         )
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                raw_citas = data.get("data", [])
-                citas = []
-                for c in raw_citas:
-                    # Filtro de seguridad adicional: Descartar si el estado es 'C' (Cancelado) o tiene cancelCode
-                    if c.get("appointmentState") == "C" or c.get("cancelCode"):
-                        continue
+            data = self._request_json(req, timeout=15)
+            raw_citas = data.get("data", [])
+            citas = []
+            for c in raw_citas:
+                # Filtro de seguridad adicional: Descartar si el estado es 'C' (Cancelado) o tiene cancelCode
+                if c.get("appointmentState") == "C" or c.get("cancelCode"):
+                    continue
 
-                    if not self.patient_name and c.get("patient"):
-                        self.patient_name = c.get("patient")
-                    if not self.patient_id and c.get("patientID"):
-                        self.patient_id = c.get("patientID")
+                if not self.patient_name and c.get("patient"):
+                    self.patient_name = c.get("patient")
+                if not self.patient_id and c.get("patientID"):
+                    self.patient_id = c.get("patientID")
 
-                    start_dt = c.get("start", "")
-                    date_part = start_dt.split("T")[0] if "T" in start_dt else start_dt
-                    time_part = start_dt.split("T")[1][:5] if "T" in start_dt else ""
+                start_dt = c.get("start", "")
+                date_part = start_dt.split("T")[0] if "T" in start_dt else start_dt
+                time_part = start_dt.split("T")[1][:5] if "T" in start_dt else ""
 
-                    citas.append({
-                        "appointmentID": c.get("appointmentID"),
-                        "code": c.get("code"),
-                        "doctor": c.get("doctor"),
-                        "doctorID": c.get("doctorID"),
-                        "service": c.get("service"),
-                        "serviceID": c.get("serviceID"),
-                        "specialty": c.get("specialty"),
-                        "specialtyID": c.get("specialtyID"),
-                        "planID": c.get("planID"),
-                        "attentionTypeID": c.get("attentionTypeID", 1), # 1 = Presencial
-                        "date": date_part,
-                        "time": time_part,
-                        "location": c.get("officeName", "Consultorio HUSI"),
-                        "status": "PROGRAMADA",
-                        "raw_start": start_dt
-                    })
-                return citas
+                citas.append({
+                    "appointmentID": c.get("appointmentID"),
+                    "code": c.get("code"),
+                    "doctor": c.get("doctor"),
+                    "doctorID": c.get("doctorID"),
+                    "service": c.get("service"),
+                    "serviceID": c.get("serviceID"),
+                    "specialty": c.get("specialty"),
+                    "specialtyID": c.get("specialtyID"),
+                    "planID": c.get("planID"),
+                    "attentionTypeID": c.get("attentionTypeID", 1), # 1 = Presencial
+                    "date": date_part,
+                    "time": time_part,
+                    "location": c.get("officeName", "Consultorio HUSI"),
+                    "status": "PROGRAMADA",
+                    "raw_start": start_dt
+                })
+            return citas
         except Exception as e:
             print(f"[Scraper] Error al obtener citas activas: {e}", file=sys.stderr)
             return []
 
-    def consultar_disponibilidad_real(self, cita):
-        """Consulta la disponibilidad REAL en HUSI para el servicio y especialidad específicos de una cita."""
-        if not self.token or not cita:
+    def consultar_disponibilidad_servicio(self, service_id, plan_id, specialty_id, attention_type_id=1, exclude_appt_id=None):
+        """Consulta la disponibilidad REAL en HUSI para cualquier combinación de servicio, plan y especialidad."""
+        if not self.token or not service_id or not specialty_id:
             return []
 
-        service_id = cita.get("serviceID")
-        plan_id = cita.get("planID")
-        specialty_id = cita.get("specialtyID")
-        appt_id = cita.get("appointmentID")
-        attention_type_id = cita.get("attentionTypeID", 1)
-
         now_ts = int(datetime.now().timestamp() * 1000)
-        url = (
-            f"{self.config.base_url}/paciente/scheduleavailability/get?"
-            f"available=true&serviceID={service_id}&planID={plan_id}&specialtyID={specialty_id}&"
-            f"attentionTypeID={attention_type_id}&excludeAppointmentID={appt_id}&_t={now_ts}"
-        )
+        params = {
+            "available": "true",
+            "serviceID": str(service_id),
+            "specialtyID": str(specialty_id),
+            "attentionTypeID": str(attention_type_id),
+            "_t": str(now_ts)
+        }
+        if plan_id is not None:
+            params["planID"] = str(plan_id)
+        if exclude_appt_id is not None:
+            params["excludeAppointmentID"] = str(exclude_appt_id)
+
+        url = f"{self.config.base_url}/paciente/scheduleavailability/get?{urllib.parse.urlencode(params)}"
         req = urllib.request.Request(
             url,
             headers={
@@ -213,12 +309,79 @@ class HusiScraperAgent:
             }
         )
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data.get("data", [])
+            data = self._request_json(req, timeout=15)
+            return data.get("data", []) if isinstance(data, dict) else []
         except Exception as e:
-            print(f"[Scraper] Error consultando disponibilidad real para cita {appt_id}: {e}", file=sys.stderr)
+            print(f"[Scraper] Error consultando disponibilidad para serviceID={service_id} planID={plan_id}: {e}", file=sys.stderr)
             return []
+
+    def consultar_disponibilidad_real(self, cita):
+        """Consulta la disponibilidad REAL en HUSI para el servicio y especialidad específicos de una cita."""
+        if not self.token or not cita:
+            return []
+        return self.consultar_disponibilidad_servicio(
+            service_id=cita.get("serviceID"),
+            plan_id=cita.get("planID"),
+            specialty_id=cita.get("specialtyID"),
+            attention_type_id=cita.get("attentionTypeID", 1),
+            exclude_appt_id=cita.get("appointmentID")
+        )
+
+    def agendar_nueva_cita(self, target, slot, plan_id):
+        """Ejecuta el agendamiento de una nueva cita en el backend de HUSI via POST /api/appointment."""
+        if not self.token:
+            return False, "Sin token de sesión HUSI"
+        if not self.patient_id:
+            self.obtener_perfil_paciente()
+        if not self.patient_id:
+            return False, "No se pudo determinar patientID para agendar nueva cita"
+
+        url = f"{self.config.base_url}/api/appointment"
+        raw_s = slot.get("raw") or slot
+        dt_raw = slot.get("dateTime") or slot.get("start") or f"{slot.get('date')}T{slot.get('time')}:00"
+        start_time = dt_raw[:16] if len(dt_raw) >= 16 else dt_raw
+
+        payload = {
+            "planID": plan_id,
+            "serviceID": target.get("serviceID"),
+            "specialtyID": target.get("specialtyID"),
+            "entityID": raw_s.get("entityID", 7),
+            "patientID": self.patient_id,
+            "doctorID": raw_s.get("userID") or raw_s.get("doctorID"),
+            "start": start_time,
+            "attentionTypeID": slot.get("attentionTypeID", target.get("attentionTypeID", 1)),
+            "scheduleQty": 1,
+            "isEmbedded": "1"
+        }
+        if raw_s.get("appointmentTypeID") is not None:
+            payload["appointmentTypeID"] = raw_s.get("appointmentTypeID")
+        if self.config.medical_order_number:
+            payload["medicalOrder"] = self.config.medical_order_number
+        if self.config.medical_order_date:
+            payload["medicalOrderDate"] = self.config.medical_order_date
+
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json;charset=UTF-8",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) HUSI-Agent/2.0",
+                "Referer": f"{self.config.base_url}/paciente/agendamiento",
+                "Origin": self.config.base_url
+            },
+            method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                resp_text = resp.read().decode("utf-8", errors="ignore")
+                return True, f"Cita nueva confirmada en servidor HUSI: {resp_text}"
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            return False, f"HTTP Error {e.code} al agendar nueva cita en HUSI: {err_body}"
+        except Exception as e:
+            return False, f"Error al ejecutar POST de nueva cita: {str(e)}"
 
     def reprogramar_cita(self, cita, slot):
         """Ejecuta la confirmación de reprogramación en el backend de HUSI via PUT /api/appointment."""
@@ -322,6 +485,19 @@ class HusiValidatorAgent:
             except Exception:
                 continue
 
+            # 0. Criterio de Seguridad: Nunca agendar en fechas pasadas
+            if slot_date_dt < datetime.now().date():
+                continue
+
+            # 0b. Criterio de Fecha Mínima (opcional)
+            if self.config.min_date:
+                try:
+                    min_dt = datetime.strptime(self.config.min_date, "%Y-%m-%d").date()
+                    if slot_date_dt < min_dt:
+                        continue
+                except Exception:
+                    pass
+
             # 1. Criterio de Fecha: Debe ser anterior a la cita actual
             dias_adelanto = (fecha_actual_dt - slot_date_dt).days
             if dias_adelanto < self.config.min_days_earlier:
@@ -385,7 +561,8 @@ class HusiValidatorAgent:
                     f"Se detectaron {len(slots_reales)} cupos en el portal para '{cita_actual.get('service')}', "
                     f"pero ninguno cumplió con todos tus criterios configurados "
                     f"(Horario: {self.config.preferred_time}, Doctor: {self.config.preferred_doctor}, "
-                    f"Modalidad: {self.config.modality}, Máx Fecha: {self.config.max_date or 'Sin límite'}). "
+                    f"Modalidad: {self.config.modality}, Mín Fecha: {self.config.min_date or 'Sin límite'}, "
+                    f"Máx Fecha: {self.config.max_date or 'Sin límite'}). "
                     f"Se preserva la cita actual del {cita_actual.get('date')} {cita_actual.get('time')}."
                 ),
                 "meets_all_criteria": False,
@@ -410,34 +587,131 @@ class HusiValidatorAgent:
             "slots_checked_count": len(slots_reales)
         }
 
+    def evaluar_nueva_cita(self, target, slots_reales):
+        """Evalúa cupos disponibles para agendar una cita NUEVA respetando FECHA_MINIMA, fecha máxima y preferencias."""
+        target_name = target.get("name") or f"Servicio {target.get('serviceID')}"
+        if not slots_reales:
+            return {
+                "decision": "NO_VALID_SLOTS",
+                "selected_slot": None,
+                "reasoning": f"Sondeo en vivo completado: 0 cupos disponibles para tu plan en '{target_name}'.",
+                "meets_all_criteria": False,
+                "slots_checked_count": 0
+            }
+
+        candidatos_aprobados = []
+        max_date_str = self.config.new_appointment_max_date
+
+        for s in slots_reales:
+            dt_raw = s.get("dateTime") or s.get("start") or s.get("date") or ""
+            if "T" in dt_raw:
+                parts = dt_raw.split("T")
+                slot_date_str = parts[0]
+                slot_time_str = parts[1][:5]
+            else:
+                slot_date_str = s.get("date", "")
+                slot_time_str = s.get("time", "")
+
+            slot_doctor = s.get("doctorName") or s.get("doctor") or ""
+            att_types = s.get("attentionTypeIds") or [s.get("attentionTypeID", 1)]
+            slot_attention_type = att_types[0] if isinstance(att_types, list) and len(att_types) > 0 else 1
+
+            try:
+                slot_date_dt = datetime.strptime(slot_date_str, "%Y-%m-%d").date()
+            except Exception:
+                continue
+
+            if slot_date_dt < datetime.now().date():
+                continue
+
+            if self.config.min_date:
+                try:
+                    min_dt = datetime.strptime(self.config.min_date, "%Y-%m-%d").date()
+                    if slot_date_dt < min_dt:
+                        continue
+                except Exception:
+                    pass
+
+            if max_date_str:
+                try:
+                    max_dt = datetime.strptime(max_date_str, "%Y-%m-%d").date()
+                    if slot_date_dt > max_dt:
+                        continue
+                except Exception:
+                    pass
+
+            hour = 0
+            if slot_time_str and ":" in slot_time_str:
+                try:
+                    hour = int(slot_time_str.split(":")[0])
+                except Exception:
+                    hour = 0
+            if self.config.preferred_time == "morning" and hour >= 12:
+                continue
+            if self.config.preferred_time == "afternoon" and hour < 12:
+                continue
+
+            if self.config.preferred_doctor not in ("any", "same_doctor", "") and self.config.preferred_doctor:
+                if self.config.preferred_doctor.lower() not in slot_doctor.lower():
+                    continue
+
+            if self.config.modality == "presencial" and slot_attention_type == 2:
+                continue
+            if self.config.modality == "virtual" and slot_attention_type != 2:
+                continue
+
+            candidatos_aprobados.append({
+                "id": s.get("scheduleID") or s.get("id"),
+                "scheduleID": s.get("scheduleID") or s.get("id"),
+                "date": slot_date_str,
+                "time": slot_time_str,
+                "dateTime": dt_raw,
+                "doctor": slot_doctor,
+                "attentionTypeID": slot_attention_type,
+                "room": f"Consultorio {s.get('officeID', 'HUSI')}",
+                "raw": s
+            })
+
+        if not candidatos_aprobados:
+            return {
+                "decision": "NO_VALID_SLOTS",
+                "selected_slot": None,
+                "reasoning": (
+                    f"Se detectaron {len(slots_reales)} cupos para '{target_name}', pero ninguno cumplió los criterios "
+                    f"(Mín Fecha: {self.config.min_date or 'Sin límite'}, Máx Fecha: {max_date_str or 'Sin límite'}, "
+                    f"Horario: {self.config.preferred_time}, Modalidad: {self.config.modality})."
+                ),
+                "meets_all_criteria": False,
+                "slots_checked_count": len(slots_reales)
+            }
+
+        candidatos_aprobados.sort(key=lambda x: (x["date"], x["time"]))
+        mejor = candidatos_aprobados[0]
+
+        return {
+            "decision": "CONFIRM_BOOK",
+            "selected_slot": mejor,
+            "reasoning": (
+                f"¡Cupo válido encontrado en HUSI para agendar '{target_name}'! "
+                f"Fecha: {mejor['date']} a las {mejor['time']} ({mejor['doctor']})."
+            ),
+            "meets_all_criteria": True,
+            "slots_checked_count": len(slots_reales)
+        }
+
 class HusiNotifierAgent:
     """Agente Notificador: Dispara alertas reales si se confirma una cita o en estado del sondeo."""
     def __init__(self, config: HusiConfig):
         self.config = config
 
-    def notificar_reprogramacion(self, cita_antigua, nueva_cita, paciente):
-        titulo = f"✅ ¡Cita de {cita_antigua.get('specialty')} en HUSI Reprogramada con Éxito!"
-        mensaje = (
-            f"Hola {paciente},\n\n"
-            f"Tu bot autónomo ha reprogramado con éxito tu cita en el Hospital Universitario San Ignacio:\n\n"
-            f"• Servicio: {cita_antigua.get('service')}\n"
-            f"• Especialidad: {cita_antigua.get('specialty')}\n"
-            f"• Profesional Asignado: {nueva_cita.get('doctor')}\n"
-            f"• NUEVA FECHA CONFIRMADA: {nueva_cita.get('date')} a las {nueva_cita.get('time')} hrs\n"
-            f"• Cita Anterior: {cita_antigua.get('date')} {cita_antigua.get('time')}\n"
-            f"• Adelanto conseguido: {nueva_cita.get('daysEarlier')} días antes\n"
-            f"• Ubicación: {nueva_cita.get('room') or cita_antigua.get('location')}\n\n"
-            f"Puedes verificar tu confirmación oficial ingresando en:\n"
-            f"https://agendatucita.husi.org.co/paciente"
-        )
-        
+    def _enviar_alerta(self, titulo, mensaje):
         # 1. Enviar correo electrónico real via SMTP si hay credenciales configuradas
         smtp_user = os.environ.get("SMTP_USER") or os.environ.get("EMAIL_USER")
         smtp_pass = os.environ.get("SMTP_PASS") or os.environ.get("EMAIL_PASS") or os.environ.get("EMAIL_APP_PASSWORD")
         smtp_host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
         smtp_port = int(os.environ.get("SMTP_PORT", "587"))
         email_sent = False
-        
+
         if smtp_user and smtp_pass and self.config.notification_email:
             try:
                 import smtplib
@@ -448,7 +722,7 @@ class HusiNotifierAgent:
                 msg['To'] = self.config.notification_email
                 msg['Subject'] = titulo
                 msg.attach(MIMEText(mensaje, 'plain', 'utf-8'))
-                
+
                 server = smtplib.SMTP(smtp_host, smtp_port, timeout=12)
                 server.starttls()
                 server.login(smtp_user, smtp_pass)
@@ -465,7 +739,7 @@ class HusiNotifierAgent:
                 f"https://ntfy.sh/{self.config.ntfy_topic}",
                 data=mensaje.encode("utf-8"),
                 headers={
-                    "Title": titulo,
+                    "Title": titulo.encode("ascii", "ignore").decode("ascii") or "HUSI Cita Confirmada",
                     "Priority": "urgent",
                     "Tags": "hospital,white_check_mark"
                 }
@@ -474,6 +748,24 @@ class HusiNotifierAgent:
         except Exception:
             pass
 
+        return email_sent
+
+    def notificar_reprogramacion(self, cita_antigua, nueva_cita, paciente):
+        titulo = f"✅ ¡Cita de {cita_antigua.get('specialty')} en HUSI Reprogramada con Éxito!"
+        mensaje = (
+            f"Hola {paciente},\n\n"
+            f"Tu bot autónomo ha reprogramado con éxito tu cita en el Hospital Universitario San Ignacio:\n\n"
+            f"• Servicio: {cita_antigua.get('service')}\n"
+            f"• Especialidad: {cita_antigua.get('specialty')}\n"
+            f"• Profesional Asignado: {nueva_cita.get('doctor')}\n"
+            f"• NUEVA FECHA CONFIRMADA: {nueva_cita.get('date')} a las {nueva_cita.get('time')} hrs\n"
+            f"• Cita Anterior: {cita_antigua.get('date')} {cita_antigua.get('time')}\n"
+            f"• Adelanto conseguido: {nueva_cita.get('daysEarlier')} días antes\n"
+            f"• Ubicación: {nueva_cita.get('room') or cita_antigua.get('location')}\n\n"
+            f"Puedes verificar tu confirmación oficial ingresando en:\n"
+            f"https://agendatucita.husi.org.co/paciente"
+        )
+        email_sent = self._enviar_alerta(titulo, mensaje)
         return {
             "sent": True,
             "email_sent": email_sent,
@@ -481,6 +773,32 @@ class HusiNotifierAgent:
             "timestamp": datetime.now().isoformat(),
             "specialty": cita_antigua.get("specialty"),
             "service": cita_antigua.get("service"),
+            "newDate": nueva_cita.get("date"),
+            "newTime": nueva_cita.get("time"),
+            "doctor": nueva_cita.get("doctor")
+        }
+
+    def notificar_nueva_cita(self, target, nueva_cita, paciente):
+        nombre_serv = target.get("name") or f"Servicio {target.get('serviceID')}"
+        titulo = f"✅ ¡Nueva Cita de {nombre_serv} en HUSI Agendada con Éxito!"
+        mensaje = (
+            f"Hola {paciente},\n\n"
+            f"Tu bot autónomo ha agendado una nueva cita en el Hospital Universitario San Ignacio:\n\n"
+            f"• Servicio: {nombre_serv}\n"
+            f"• CUPS: {target.get('cups') or 'N/A'}\n"
+            f"• Profesional Asignado: {nueva_cita.get('doctor')}\n"
+            f"• FECHA CONFIRMADA: {nueva_cita.get('date')} a las {nueva_cita.get('time')} hrs\n"
+            f"• Ubicación: {nueva_cita.get('room') or 'Consultorio HUSI'}\n\n"
+            f"Puedes verificar tu confirmación oficial ingresando en:\n"
+            f"https://agendatucita.husi.org.co/paciente"
+        )
+        email_sent = self._enviar_alerta(titulo, mensaje)
+        return {
+            "sent": True,
+            "email_sent": email_sent,
+            "recipient": self.config.notification_email,
+            "timestamp": datetime.now().isoformat(),
+            "service": nombre_serv,
             "newDate": nueva_cita.get("date"),
             "newTime": nueva_cita.get("time"),
             "doctor": nueva_cita.get("doctor")
@@ -500,10 +818,14 @@ def ejecutar_sondeo(config: HusiConfig):
         }
 
     citas = scraper.obtener_citas_activas()
-    if not citas:
+    if not scraper.patient_id or not scraper.patient_name:
+        scraper.obtener_perfil_paciente()
+    patient_plan_id = scraper.obtener_plan_paciente(citas)
+
+    if not citas and not config.new_appointment_targets:
         return {
             "success": False,
-            "error": "No se encontraron citas activas en HUSI para este usuario.",
+            "error": "No se encontraron citas activas en HUSI para este usuario ni servicios nuevos configurados.",
             "patient": scraper.patient_name,
             "timestamp": inicio.isoformat()
         }
@@ -512,12 +834,135 @@ def ejecutar_sondeo(config: HusiConfig):
     notificador = HusiNotifierAgent(config)
 
     appointments_evaluated = []
+    new_appointments_evaluated = []
     any_rescheduled = False
+    any_booked = False
     total_slots_found = 0
-    executions_list = []
 
-    # REGLA CLAVE: Procesar CADA UNA de las citas activas (Gastroenterología, Oftalmología, etc.)
+    # FASE A: Verificar / Agendar citas NUEVAS configuradas en NEW_APPOINTMENT_TARGETS
+    active_service_ids = {c.get("serviceID") for c in citas if c.get("serviceID")}
+    for target in config.new_appointment_targets:
+        t_sid = target.get("serviceID")
+        t_spec = target.get("specialtyID")
+        t_name = target.get("name") or f"Servicio {t_sid}"
+        t_att = target.get("attentionTypeID", 1)
+        t_plan = target.get("planID") or patient_plan_id
+        t_auto_book = target.get("autoBook", True) is True
+
+        if t_sid in active_service_ids:
+            new_appointments_evaluated.append({
+                "serviceID": t_sid,
+                "specialtyID": t_spec,
+                "name": t_name,
+                "cups": target.get("cups", ""),
+                "planID": t_plan,
+                "already_scheduled": True,
+                "slots_found_count": 0,
+                "general_slots_other_plans_count": 0,
+                "booked": False,
+                "validation": {
+                    "decision": "ALREADY_SCHEDULED",
+                    "selected_slot": None,
+                    "reasoning": f"Ya tienes una cita activa para '{t_name}' (se vigilará en la fase de reprogramación)."
+                },
+                "execution": None
+            })
+            continue
+
+        slots_plan = scraper.consultar_disponibilidad_servicio(
+            service_id=t_sid,
+            plan_id=t_plan,
+            specialty_id=t_spec,
+            attention_type_id=t_att
+        )
+        total_slots_found += len(slots_plan)
+
+        general_other_plans_count = 0
+        if len(slots_plan) == 0 and t_plan is not None:
+            slots_any = scraper.consultar_disponibilidad_servicio(
+                service_id=t_sid,
+                plan_id=None,
+                specialty_id=t_spec,
+                attention_type_id=t_att
+            )
+            general_other_plans_count = len(slots_any)
+
+        evaluacion_nueva = validador.evaluar_nueva_cita(target, slots_plan)
+        if len(slots_plan) == 0 and general_other_plans_count > 0:
+            evaluacion_nueva["reasoning"] += (
+                f" (Nota: existen {general_other_plans_count} cupos en otros planes/particular, "
+                f"pero 0 cupos habilitados para tu planID={t_plan}.)"
+            )
+
+        is_booked = False
+        ejecucion_nueva = None
+        if evaluacion_nueva.get("decision") == "CONFIRM_BOOK" and evaluacion_nueva.get("selected_slot"):
+            if config.mode == "reschedule" and config.auto_book_new_appointments and t_auto_book:
+                ok_post, msg_post = scraper.agendar_nueva_cita(target, evaluacion_nueva["selected_slot"], t_plan)
+                if ok_post:
+                    is_booked = True
+                    any_booked = True
+                    ejecucion_nueva = notificador.notificar_nueva_cita(
+                        target=target,
+                        nueva_cita=evaluacion_nueva["selected_slot"],
+                        paciente=scraper.patient_name or "Paciente HUSI"
+                    )
+                    ejecucion_nueva["confirmation_details"] = msg_post
+                else:
+                    evaluacion_nueva["reasoning"] += f" [Aviso HUSI al agendar nueva cita: {msg_post}]"
+            else:
+                evaluacion_nueva["dry_run_would_book"] = True
+                if config.mode != "reschedule":
+                    evaluacion_nueva["reasoning"] += f" [Modo {config.mode}: no se ejecutó POST /api/appointment]"
+                elif not t_auto_book:
+                    evaluacion_nueva["reasoning"] += " [Solo diagnóstico: autoBook=false para este servicio]"
+
+        new_appointments_evaluated.append({
+            "serviceID": t_sid,
+            "specialtyID": t_spec,
+            "name": t_name,
+            "cups": target.get("cups", ""),
+            "planID": t_plan,
+            "autoBook": t_auto_book,
+            "already_scheduled": False,
+            "slots_found_count": len(slots_plan),
+            "general_slots_other_plans_count": general_other_plans_count,
+            "booked": is_booked,
+            "validation": evaluacion_nueva,
+            "execution": ejecucion_nueva
+        })
+
+    # FASE B: Procesar citas activas existentes (respetando TARGET_SERVICE_FILTER si está configurado)
     for cita in citas:
+        combined_label = f"{cita.get('service') or ''} {cita.get('specialty') or ''}".lower()
+        if config.target_service_filter and not any(f in combined_label for f in config.target_service_filter):
+            appointments_evaluated.append({
+                "appointmentID": cita.get("appointmentID"),
+                "code": cita.get("code"),
+                "specialty": cita.get("specialty"),
+                "service": cita.get("service"),
+                "serviceID": cita.get("serviceID"),
+                "planID": cita.get("planID"),
+                "doctor": cita.get("doctor"),
+                "doctorID": cita.get("doctorID"),
+                "date": cita.get("date"),
+                "time": cita.get("time"),
+                "location": cita.get("location"),
+                "skipped_by_filter": True,
+                "slots_found_count": 0,
+                "slots_real": [],
+                "validation": {
+                    "decision": "SKIPPED_BY_FILTER",
+                    "selected_slot": None,
+                    "reasoning": f"Omitida por TARGET_SERVICE_FILTER ({', '.join(config.target_service_filter)}).",
+                    "meets_all_criteria": False,
+                    "slots_checked_count": 0
+                },
+                "rescheduled": False,
+                "execution": None
+            })
+            continue
+
         slots_reales = scraper.consultar_disponibilidad_real(cita)
         total_slots_found += len(slots_reales)
 
@@ -527,30 +972,37 @@ def ejecutar_sondeo(config: HusiConfig):
         ejecucion_info = None
 
         if evaluacion.get("decision") == "CONFIRM_RESCHEDULE" and evaluacion.get("selected_slot"):
-            # Enviar solicitud oficial de reprogramación a HUSI
-            success_put, msg_put = scraper.reprogramar_cita(cita, evaluacion["selected_slot"])
-            if success_put:
-                is_rescheduled = True
-                any_rescheduled = True
-                ejecucion_info = notificador.notificar_reprogramacion(
-                    cita_antigua=cita,
-                    nueva_cita=evaluacion["selected_slot"],
-                    paciente=scraper.patient_name
-                )
-                ejecucion_info["confirmation_details"] = msg_put
+            if config.mode == "reschedule":
+                # Enviar solicitud oficial de reprogramación a HUSI
+                success_put, msg_put = scraper.reprogramar_cita(cita, evaluacion["selected_slot"])
+                if success_put:
+                    is_rescheduled = True
+                    any_rescheduled = True
+                    ejecucion_info = notificador.notificar_reprogramacion(
+                        cita_antigua=cita,
+                        nueva_cita=evaluacion["selected_slot"],
+                        paciente=scraper.patient_name
+                    )
+                    ejecucion_info["confirmation_details"] = msg_put
+                else:
+                    evaluacion["reasoning"] += f" [Aviso confirmación HUSI: {msg_put}]"
             else:
-                evaluacion["reasoning"] += f" [Aviso confirmación HUSI: {msg_put}]"
+                evaluacion["dry_run_would_reschedule"] = True
+                evaluacion["reasoning"] += f" [Modo {config.mode}: no se ejecutó PUT /api/appointment]"
 
         appointments_evaluated.append({
             "appointmentID": cita.get("appointmentID"),
             "code": cita.get("code"),
             "specialty": cita.get("specialty"),
             "service": cita.get("service"),
+            "serviceID": cita.get("serviceID"),
+            "planID": cita.get("planID"),
             "doctor": cita.get("doctor"),
             "doctorID": cita.get("doctorID"),
             "date": cita.get("date"),
             "time": cita.get("time"),
             "location": cita.get("location"),
+            "skipped_by_filter": False,
             "slots_found_count": len(slots_reales),
             "slots_real": slots_reales,
             "validation": evaluacion,
@@ -588,29 +1040,38 @@ def ejecutar_sondeo(config: HusiConfig):
                 })
 
     # Cita representativa para retrocompatibilidad
-    primary_eval = next((e for e in appointments_evaluated if e["rescheduled"]), appointments_evaluated[0])
+    primary_eval = next((e for e in appointments_evaluated if e["rescheduled"]), appointments_evaluated[0] if appointments_evaluated else {})
 
     return {
         "success": True,
         "is_mocked": False,
+        "mode": config.mode,
         "timestamp": inicio.strftime("%Y-%m-%d %H:%M:%S"),
         "patient": scraper.patient_name or "Paciente HUSI",
+        "patient_plan_id": patient_plan_id,
         "doc_number": config.doc_num,
         "base_url": config.base_url,
         "criteria": {
+            "mode": config.mode,
             "preferred_time": config.preferred_time,
             "preferred_doctor": config.preferred_doctor,
             "modality": config.modality,
             "min_days_earlier": config.min_days_earlier,
+            "min_date": config.min_date,
             "max_date": config.max_date,
+            "new_appointment_max_date": config.new_appointment_max_date,
+            "target_service_filter": config.target_service_filter,
+            "auto_book_new_appointments": config.auto_book_new_appointments,
             "polling_interval_minutes": config.polling_interval_minutes
         },
         "total_appointments_tracked": len(citas),
         "all_appointments": citas,
         "appointments_evaluated": appointments_evaluated,
+        "new_appointments_evaluated": new_appointments_evaluated,
         "discovered_doctors": discovered_doctors,
         "slots_found_real_count": total_slots_found,
         "rescheduled": any_rescheduled,
+        "booked_new": any_booked,
         # Retrocompatibilidad
         "current_appointment": primary_eval,
         "validation": primary_eval.get("validation"),
@@ -627,16 +1088,46 @@ def generar_reporte_markdown(res):
     total_citas = res.get("total_appointments_tracked", 0)
     total_cupos = res.get("slots_found_real_count", 0)
     rescheduled = res.get("rescheduled", False)
+    booked_new = res.get("booked_new", False)
+    mode = res.get("mode", "reschedule")
 
-    status_badge = "🎉 **¡CITA REPROGRAMADA EXITOSAMENTE!**" if rescheduled else "✅ **Sondeo Completado (Citas vigentes preservadas)**"
+    if booked_new and rescheduled:
+        status_badge = "🎉 **¡NUEVA CITA AGENDADA Y CITA REPROGRAMADA EXITOSAMENTE!**"
+    elif booked_new:
+        status_badge = "🎉 **¡NUEVA CITA AGENDADA EXITOSAMENTE!**"
+    elif rescheduled:
+        status_badge = "🎉 **¡CITA REPROGRAMADA EXITOSAMENTE!**"
+    else:
+        status_badge = f"✅ **Sondeo Completado (Modo `{mode}` — Citas vigentes preservadas)**"
 
     md = []
     md.append("## 🏥 Reporte de Monitoreo de Citas Médicas - HUSI\n")
     md.append(f"{status_badge}\n")
-    md.append(f"- **Paciente:** `{patient}`")
+    md.append(f"- **Paciente:** `{patient}` (planID: `{res.get('patient_plan_id')}`)")
+    md.append(f"- **Modo de Ejecución:** `{mode}`")
     md.append(f"- **Fecha y Hora del Sondeo:** `{timestamp}`")
-    md.append(f"- **Total de Citas en Monitoreo:** `{total_citas}`")
-    md.append(f"- **Cupos Disponibles Detectados en HUSI:** `{total_cupos}`\n")
+    md.append(f"- **Total de Citas Activas:** `{total_citas}`")
+    md.append(f"- **Cupos Disponibles Detectados en HUSI (tu plan):** `{total_cupos}`\n")
+
+    new_appts = res.get("new_appointments_evaluated", [])
+    if new_appts:
+        md.append("### 🆕 Búsqueda de Citas Nuevas (Órdenes Pendientes)\n")
+        md.append("| Servicio | CUPS | Cupos (Tu Plan) | Cupos (Otros Planes) | Diagnóstico y Acción |")
+        md.append("| :--- | :---: | :---: | :---: | :--- |")
+        for na in new_appts:
+            val_na = na.get("validation", {})
+            if na.get("booked"):
+                sl = val_na.get("selected_slot", {})
+                diag = f"🚀 **AGENDADA AL {sl.get('date')} {sl.get('time')}** con {sl.get('doctor')}"
+            elif na.get("already_scheduled"):
+                diag = "✅ Ya agendada (en vigilancia de reprogramación)"
+            elif val_na.get("dry_run_would_book"):
+                sl = val_na.get("selected_slot", {})
+                diag = f"🧪 Dry-run: agendaría {sl.get('date')} {sl.get('time')} ({sl.get('doctor')})"
+            else:
+                diag = val_na.get("reasoning", "Sin cupos válidos")
+            md.append(f"| **{na.get('name')}** (`{na.get('serviceID')}`) | `{na.get('cups') or '-'}` | **{na.get('slots_found_count', 0)}** | {na.get('general_slots_other_plans_count', 0)} | {diag} |")
+        md.append("")
     
     md.append("### 📋 Resumen por Cita Médica Agendada\n")
     md.append("| Especialidad | Servicio | Cita Actual Agendada | Cupos en HUSI | Diagnóstico y Acción | Adelanto |")
@@ -655,6 +1146,13 @@ def generar_reporte_markdown(res):
             slot = val.get("selected_slot", {})
             decision_str = f"🚀 **REPROGRAMADA AL {slot.get('date')} {slot.get('time')}** con {slot.get('doctor')}"
             adelanto = f"**+{slot.get('daysEarlier', 0)} días**"
+        elif appt.get("skipped_by_filter"):
+            decision_str = "⏭️ Omitida por filtro de servicio"
+            adelanto = "-"
+        elif val.get("dry_run_would_reschedule"):
+            slot = val.get("selected_slot", {})
+            decision_str = f"🧪 Dry-run: reprogramaría al {slot.get('date')} {slot.get('time')} ({slot.get('doctor')})"
+            adelanto = f"+{slot.get('daysEarlier', 0)} d"
         elif slots_count > 0:
             decision_str = "🔍 Cupos detectados pero no adelantan tu cita o no cumplen filtros"
             adelanto = "0 d"
@@ -666,13 +1164,16 @@ def generar_reporte_markdown(res):
 
     md.append("\n### ⚙️ Criterios de Evaluación Configurados\n")
     crit = res.get("criteria", {})
+    md.append(f"- **Modo:** `{crit.get('mode', 'reschedule')}`")
     md.append(f"- **Franja Horaria:** `{crit.get('preferred_time', 'any')}`")
     md.append(f"- **Preferencia Doctor:** `{crit.get('preferred_doctor', 'any')}`")
     md.append(f"- **Modalidad:** `{crit.get('modality', 'presencial')}`")
     md.append(f"- **Mínimo de Adelanto Exigido:** `{crit.get('min_days_earlier', 1)} día(s)`")
-    md.append(f"- **Fecha Límite Máxima:** `{crit.get('max_date') or 'Sin restricción'}`\n")
+    md.append(f"- **Fecha Límite Mínima:** `{crit.get('min_date') or 'Sin restricción'}`")
+    md.append(f"- **Fecha Límite Máxima:** `{crit.get('max_date') or 'Sin restricción'}`")
+    md.append(f"- **Filtro de Servicios:** `{', '.join(crit.get('target_service_filter') or []) or 'Todos'}`\n")
 
-    md.append("> 🔔 **Nota:** Este bot se ejecuta automáticamente cada 5 minutos. Solo recibirás correo electrónico si ocurre una **reprogramación efectiva**.")
+    md.append("> 🔔 **Nota:** Solo recibirás correo electrónico si ocurre una **cita nueva agendada o reprogramación efectiva**.")
     return "\n".join(md)
 
 def imprimir_reporte_consola(res):
@@ -682,12 +1183,23 @@ def imprimir_reporte_consola(res):
         return
 
     print("\n" + "=" * 80)
-    print("🏥 HUSI MULTI-AGENT APPOINTMENT MONITOR - RESUMEN DE EJECUCIÓN")
+    print(f"🏥 HUSI MULTI-AGENT APPOINTMENT MONITOR - RESUMEN DE EJECUCIÓN (MODO: {res.get('mode', 'reschedule').upper()})")
     print("=" * 80)
-    print(f"👤 Paciente: {res.get('patient')} | Cédula: CC {res.get('doc_number')}")
+    print(f"👤 Paciente: {res.get('patient')} | planID: {res.get('patient_plan_id')} | Cédula: CC {res.get('doc_number')}")
     print(f"⏱️ Fecha/Hora: {res.get('timestamp')}")
-    print(f"📊 Citas en Monitoreo: {res.get('total_appointments_tracked', 0)} | Cupos Detectados en HUSI: {res.get('slots_found_real_count', 0)}")
+    print(f"📊 Citas Activas: {res.get('total_appointments_tracked', 0)} | Cupos Detectados en HUSI (tu plan): {res.get('slots_found_real_count', 0)}")
     print("-" * 80)
+
+    new_appts = res.get("new_appointments_evaluated", [])
+    if new_appts:
+        print("BÚSQUEDA DE CITAS NUEVAS (ÓRDENES PENDIENTES):")
+        for idx, na in enumerate(new_appts, 1):
+            val_na = na.get("validation", {})
+            print(f"\nN{idx}. [{na.get('cups') or 'N/A'}] {na.get('name')} (serviceID={na.get('serviceID')}, planID={na.get('planID')})")
+            print(f"   • Cupos para tu plan: {na.get('slots_found_count', 0)} | Cupos otros planes: {na.get('general_slots_other_plans_count', 0)}")
+            print(f"   • Diagnóstico: {val_na.get('reasoning')}")
+        print("-" * 80)
+
     print("DETALLE POR CITA AGENDADA:")
 
     for i, appt in enumerate(res.get("appointments_evaluated", []), 1):
@@ -699,24 +1211,30 @@ def imprimir_reporte_consola(res):
         val = appt.get("validation", {})
         reprog = appt.get("rescheduled", False)
 
-        print(f"\n{i}. [{spec}] {serv}")
+        print(f"\n{i}. [{spec}] {serv} (serviceID={appt.get('serviceID')}, planID={appt.get('planID')})")
         print(f"   • Cita Actual: {fecha} ({doc})")
+        if appt.get("skipped_by_filter"):
+            print(f"   • Estado: OMITIDA POR FILTRO ({val.get('reasoning')})")
+            continue
         print(f"   • Cupos en Portal HUSI: {slots} cupo(s) encontrado(s)")
         if reprog:
             slot = val.get("selected_slot", {})
             print(f"   • 🚀 ¡REPROGRAMACIÓN EXITOSA!: Nueva fecha {slot.get('date')} {slot.get('time')} ({slot.get('doctor')}) | Adelantada {slot.get('daysEarlier')} días")
+        elif val.get("dry_run_would_reschedule"):
+            slot = val.get("selected_slot", {})
+            print(f"   • 🧪 DRY-RUN: Reprogramaría a {slot.get('date')} {slot.get('time')} ({slot.get('doctor')}) | Adelanto {slot.get('daysEarlier')} días")
         elif slots > 0:
-            print(f"   • Diagnóstico: Los cupos existentes no adelantan tu cita o no cumplen tus criterios.")
+            print(f"   • Diagnóstico: {val.get('reasoning')}")
             print(f"   • Decisión: PRESERVAR CITA ACTUAL (Se mantiene tu fecha)")
         else:
             print(f"   • Diagnóstico: No hay cupos disponibles en este momento.")
-            print(f"   • Decisión: SIN CUPOS (Continuar monitoreo cada 5 minutos)")
+            print(f"   • Decisión: SIN CUPOS (Continuar monitoreo)")
 
     print("-" * 80)
     crit = res.get("criteria", {})
-    print(f"⚙️ Criterios: Horario={crit.get('preferred_time')} | Doctor={crit.get('preferred_doctor')} | Modalidad={crit.get('modality')}")
-    if res.get("rescheduled"):
-        print("🎉 ESTADO FINAL: ¡REPROGRAMACIÓN CONFIRMADA! Notificación enviada.")
+    print(f"⚙️ Criterios: Horario={crit.get('preferred_time')} | Doctor={crit.get('preferred_doctor')} | Modalidad={crit.get('modality')} | MínFecha={crit.get('min_date') or 'Sin límite'} | MáxFecha={crit.get('max_date') or 'Sin límite'}")
+    if res.get("booked_new") or res.get("rescheduled"):
+        print("🎉 ESTADO FINAL: ¡ACCIÓN CONFIRMADA EN HUSI! Notificación enviada.")
     else:
         print("✅ ESTADO FINAL: Sondeo exitoso. Citas vigentes preservadas (Sin cambios necesarios).")
     print("=" * 80 + "\n")
@@ -731,6 +1249,8 @@ def main():
     parser.add_argument("--time", type=str, choices=["morning", "afternoon", "any"], help="Preferencia de horario")
     parser.add_argument("--doctor", type=str, help="Preferencia de doctor ('same_doctor', 'any' o nombre)")
     parser.add_argument("--modality", type=str, choices=["presencial", "virtual", "any"], help="Modalidad")
+    parser.add_argument("--min-date", type=str, help="Fecha mínima permitida (YYYY-MM-DD)")
+    parser.add_argument("--max-date", type=str, help="Fecha máxima permitida (YYYY-MM-DD)")
     parser.add_argument("--url", type=str, help="URL de la plataforma médica HUSI")
     parser.add_argument("--doc-type", type=str, help="Tipo de documento (1: CC)")
     parser.add_argument("--doc-num", type=str, help="Número de documento")

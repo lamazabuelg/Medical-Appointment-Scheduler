@@ -333,34 +333,66 @@ export const ConfigPanel: React.FC<ConfigPanelProps> = ({
             </div>
           </div>
 
-          <div>
-            <div className="flex items-center justify-between mb-1">
-              <label className="block text-xs font-semibold text-slate-700">
-                Fecha Límite Máxima
-              </label>
-              {formData.maxDate && (
-                <button
-                  type="button"
-                  onClick={() => setFormData({ ...formData, maxDate: "" })}
-                  className="text-[10px] text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
-                >
-                  Quitar límite (Cualquier fecha anterior)
-                </button>
-              )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Fecha Límite Mínima (Opcional)
+                </label>
+                {formData.minDate && (
+                  <button
+                    type="button"
+                    onClick={() => setFormData({ ...formData, minDate: "" })}
+                    className="text-[10px] text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
+                  >
+                    Quitar mínimo
+                  </button>
+                )}
+              </div>
+              <input
+                type="date"
+                value={formData.minDate || ""}
+                onChange={(e) =>
+                  setFormData({ ...formData, minDate: e.target.value })
+                }
+                className="w-full text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-800 focus:bg-white"
+              />
+              <span className="text-[10px] text-slate-500 mt-1 block">
+                {formData.minDate
+                  ? `Solo se aceptarán cupos desde el ${formData.minDate} en adelante.`
+                  : "Sin fecha mínima: acepta cupos desde hoy."}
+              </span>
             </div>
-            <input
-              type="date"
-              value={formData.maxDate || ""}
-              onChange={(e) =>
-                setFormData({ ...formData, maxDate: e.target.value })
-              }
-              className="w-full text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-800 focus:bg-white"
-            />
-            <span className="text-[10px] text-slate-500 mt-1 block">
-              {formData.maxDate
-                ? `Solo se aceptarán cupos entre hoy y el ${formData.maxDate}.`
-                : "Sin límite artificial: El agente aceptará cualquier cupo más temprano que tu cita programada."}
-            </span>
+
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Fecha Límite Máxima (Opcional)
+                </label>
+                {formData.maxDate && (
+                  <button
+                    type="button"
+                    onClick={() => setFormData({ ...formData, maxDate: "" })}
+                    className="text-[10px] text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
+                  >
+                    Quitar máximo
+                  </button>
+                )}
+              </div>
+              <input
+                type="date"
+                value={formData.maxDate || ""}
+                onChange={(e) =>
+                  setFormData({ ...formData, maxDate: e.target.value })
+                }
+                className="w-full text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-800 focus:bg-white"
+              />
+              <span className="text-[10px] text-slate-500 mt-1 block">
+                {formData.maxDate
+                  ? `Solo se aceptarán cupos hasta el ${formData.maxDate}.`
+                  : "Sin límite artificial: acepta cualquier cupo más temprano que tu cita."}
+              </span>
+            </div>
           </div>
         </div>
 

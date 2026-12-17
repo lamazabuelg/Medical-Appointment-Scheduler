@@ -366,6 +366,7 @@ app.get("/api/agent/config", (req, res) => {
     preferredDoctor: process.env.PREFERENCIA_DOCTOR || "any",
     modality: process.env.MODALIDAD || "presencial",
     minDaysEarlier: parseInt(process.env.MIN_DAYS_EARLIER || "1", 10),
+    minDate: process.env.FECHA_MINIMA || "",
     maxDate: process.env.FECHA_MAXIMA || "",
     pollingIntervalMinutes: parseInt(process.env.POLLING_INTERVAL_MINUTES || "5", 10),
     notificationChannel: process.env.NOTIFICATION_CHANNEL || "email",
@@ -408,6 +409,7 @@ const saveConfigHandler = async (req: any, res: any) => {
     if (config.preferredDoctor) updatedMap.set("PREFERENCIA_DOCTOR", config.preferredDoctor);
     if (config.modality) updatedMap.set("MODALIDAD", config.modality);
     if (config.minDaysEarlier !== undefined) updatedMap.set("MIN_DAYS_EARLIER", String(config.minDaysEarlier));
+    if (config.minDate !== undefined) updatedMap.set("FECHA_MINIMA", config.minDate);
     if (config.maxDate !== undefined) updatedMap.set("FECHA_MAXIMA", config.maxDate);
     if (config.pollingIntervalMinutes) updatedMap.set("POLLING_INTERVAL_MINUTES", String(config.pollingIntervalMinutes));
     if (config.notificationEmail) updatedMap.set("NOTIFICATION_EMAIL", config.notificationEmail);

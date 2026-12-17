@@ -27,6 +27,7 @@ export interface UserPreferences {
   preferredDoctor: string; // 'same_doctor', 'any', or specific doctor name
   modality: 'presencial' | 'virtual' | 'any';
   minDaysEarlier: number;
+  minDate?: string;
   maxDate: string;
   specialty: string;
   pollingIntervalMinutes: number;
