@@ -723,11 +723,27 @@ class HusiNotifierAgent:
                 msg['Subject'] = titulo
                 msg.attach(MIMEText(mensaje, 'plain', 'utf-8'))
 
-                server = smtplib.SMTP(smtp_host, smtp_port, timeout=12)
-                server.starttls()
-                server.login(smtp_user, smtp_pass)
-                server.send_message(msg)
-                server.quit()
+                try:
+                    if smtp_port == 465:
+                        with smtplib.SMTP_SSL(smtp_host, 465, timeout=15) as server:
+                            server.login(smtp_user, smtp_pass)
+                            server.send_message(msg)
+                    else:
+                        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+                            server.ehlo()
+                            server.starttls()
+                            server.ehlo()
+                            server.login(smtp_user, smtp_pass)
+                            server.send_message(msg)
+                except Exception as e_primary:
+                    if smtp_port != 465:
+                        print(f"[Notifier] Puerto {smtp_port} falló ({e_primary}); reintentando vía SMTP_SSL puerto 465...", file=sys.stderr)
+                        with smtplib.SMTP_SSL(smtp_host, 465, timeout=15) as server:
+                            server.login(smtp_user, smtp_pass)
+                            server.send_message(msg)
+                    else:
+                        raise
+
                 email_sent = True
                 print(f"[Notifier] Correo SMTP enviado exitosamente a {self.config.notification_email}")
             except Exception as e:
