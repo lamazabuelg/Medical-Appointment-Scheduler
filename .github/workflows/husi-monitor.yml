@@ -2,12 +2,24 @@ name: HUSI Continuous Appointment Monitor
 
 on:
   schedule:
-    # Sondeo ligero cada 20 minutos (optimizado para cuota gratuita de repos privados: ~72 min/día)
-    - cron: '*/20 * * * *'
+    # Programación inteligente Colombia (UTC-5) para repo privado (<= 2.000 min/mes gratis):
+    # - Lunes a Viernes 07:00–16:50 COT (12:00–21:50 UTC): cada 10 min (horario pico HUSI)
+    - cron: '*/10 12-21 * * 1-5'
+    # - Lunes a Viernes 17:00–17:45 COT (22:00–22:45 UTC): cada 15 min
+    - cron: '*/15 22 * * 1-5'
+    # - Sábados mañana 07:00–12:45 COT (12:00–17:45 UTC): cada 15 min
+    - cron: '*/15 12-17 * * 6'
+    # - Sábados tarde 13:00–17:30 COT (18:00–22:30 UTC): cada 30 min
+    - cron: '*/30 18-22 * * 6'
+    # - Domingos 07:00–17:30 COT (12:00–22:30 UTC): cada 30 min
+    - cron: '*/30 12-22 * * 0'
+    # - Todas las noches 18:00–20:30 COT (23:00–01:30 UTC): cada 30 min
+    # - Madrugada 21:00–06:59 COT (02:00–11:59 UTC): PAUSADO (0 min)
+    - cron: '*/30 23,0,1 * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Modo de ejecución (reschedule = real, dry-run = solo diagnóstico sin modificar citas)'
+        description: 'Modo de ejecución (reschedule = real, dry-run = diagnóstico, test-email = correo de muestra)'
         required: false
         default: 'reschedule'
         type: choice
@@ -32,16 +44,14 @@ jobs:
   run-surveillance-check:
     name: Sondeo HUSI en Vivo
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 3
 
     steps:
       - name: Descargar repositorio
         uses: actions/checkout@v4
-
-      - name: Configurar Python
-        uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          fetch-depth: 1
+          persist-credentials: false
 
       - name: Ejecutar sondeo HUSI
         env:
@@ -72,5 +82,5 @@ jobs:
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          echo "Ejecutando sondeo HUSI en modo: ${HUSI_MODE}"
-          python3 husi_agent_engine.py --mode "${HUSI_MODE}" --summary
+          echo "Ejecutando sondeo HUSI en modo: ${HUSI_MODE} ($(python3 --version))"
+          python3 husi_agent_engine.py --mode "${HUSI_MODE}" --summary --no-json

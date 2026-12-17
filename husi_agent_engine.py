@@ -115,8 +115,8 @@ class HusiScraperAgent:
         self.patient_name = None
         self.patient_id = None
 
-    def _request_json(self, req, timeout=15, retries=3):
-        """Ejecuta una petición HTTP con reintentos ante fallos transitorios de red/DNS (no reintenta HTTP 4xx/5xx)."""
+    def _request_json(self, req, timeout=10, retries=2):
+        """Ejecuta una petición HTTP con reintentos rápidos ante fallos transitorios de red/DNS (no reintenta HTTP 4xx/5xx)."""
         last_err = None
         for attempt in range(retries):
             try:
@@ -128,7 +128,7 @@ class HusiScraperAgent:
             except Exception as e:
                 last_err = e
                 if attempt < retries - 1:
-                    time.sleep(2)
+                    time.sleep(1)
         raise last_err
 
     def autenticar(self):
@@ -149,7 +149,7 @@ class HusiScraperAgent:
             }
         )
         try:
-            resp_data = self._request_json(req, timeout=15)
+            resp_data = self._request_json(req, timeout=10)
             self.token = resp_data.get("access_token")
             return True, "Autenticación exitosa en servidor HUSI"
         except urllib.error.HTTPError as e:
@@ -240,7 +240,7 @@ class HusiScraperAgent:
             }
         )
         try:
-            data = self._request_json(req, timeout=15)
+            data = self._request_json(req, timeout=10)
             raw_citas = data.get("data", [])
             citas = []
             for c in raw_citas:
@@ -309,7 +309,7 @@ class HusiScraperAgent:
             }
         )
         try:
-            data = self._request_json(req, timeout=15)
+            data = self._request_json(req, timeout=10)
             return data.get("data", []) if isinstance(data, dict) else []
         except Exception as e:
             print(f"[Scraper] Error consultando disponibilidad para serviceID={service_id} planID={plan_id}: {e}", file=sys.stderr)
@@ -953,7 +953,7 @@ def ejecutar_sondeo(config: HusiConfig):
         total_slots_found += len(slots_plan)
 
         general_other_plans_count = 0
-        if len(slots_plan) == 0 and t_plan is not None:
+        if len(slots_plan) == 0 and t_plan is not None and config.mode in ("dry-run", "monitor"):
             slots_any = scraper.consultar_disponibilidad_servicio(
                 service_id=t_sid,
                 plan_id=None,
@@ -1322,6 +1322,7 @@ def main():
     parser.add_argument("--mode", type=str, default="reschedule", choices=["reschedule", "monitor", "dry-run", "test-email"], help="Modo de ejecución")
     parser.add_argument("--duration-hours", type=float, default=3.0, help="Duración máxima de la sesión continua en horas (ej. 3.0)")
     parser.add_argument("--summary", action="store_true", help="Imprimir resumen visual en consola")
+    parser.add_argument("--no-json", action="store_true", help="Omitir volcado JSON completo en stdout (más rápido en GitHub Actions)")
     parser.add_argument("--daemon", action="store_true", help="Ejecutar en bucle continuo de sondeo según POLLING_INTERVAL_MINUTES")
     parser.add_argument("--interval", type=int, help="Intervalo de sondeo en minutos")
     parser.add_argument("--time", type=str, choices=["morning", "afternoon", "any"], help="Preferencia de horario")
@@ -1378,8 +1379,9 @@ def main():
         if args.summary or os.environ.get("GITHUB_ACTIONS"):
             imprimir_reporte_consola(resultado)
 
-        # Siempre imprimir el JSON para consumidores como server.ts
-        print(json.dumps(resultado, indent=2, ensure_ascii=False))
+        # Imprimir el JSON para consumidores como server.ts salvo que se pida --no-json
+        if not args.no_json:
+            print(json.dumps(resultado, indent=2, ensure_ascii=False))
     else:
         # Modo Bucle Continuo (Daemon) por bloques de tiempo (ej. 3 horas continuas)
         interval_secs = config.polling_interval_minutes * 60
