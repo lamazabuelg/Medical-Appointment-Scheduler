@@ -14,6 +14,7 @@ on:
         options:
           - reschedule
           - dry-run
+          - test-email
       min_date:
         description: 'Opcional: sobreescribir FECHA_MINIMA (YYYY-MM-DD)'
         required: false

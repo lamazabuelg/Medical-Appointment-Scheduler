@@ -804,6 +804,38 @@ class HusiNotifierAgent:
             "doctor": nueva_cita.get("doctor")
         }
 
+    def notificar_prueba(self):
+        titulo = "🧪 [PRUEBA / MUESTRA] Así recibirás la alerta de tu cita en HUSI"
+        mensaje = (
+            "*** ESTE ES UN CORREO DE PRUEBA (NO SE MODIFICÓ NINGUNA CITA EN EL HUSI) ***\n\n"
+            "Hola,\n\n"
+            "Tu configuración de correo SMTP en GitHub Actions funciona correctamente.\n"
+            "Así es exactamente como recibirás el aviso cuando el bot agende o reprograme una cita real:\n\n"
+            "------------------------------------------------------------\n"
+            "EJEMPLO 1 — NUEVA CITA (Junta Médica EII):\n"
+            "• Servicio: Junta Medica (Enfermedad Inflamatoria Intestinal) Primera Vez / Control\n"
+            "• Profesional Asignado: ANA MARIA LEGUIZAMO NARANJO\n"
+            "• FECHA CONFIRMADA: 2027-01-07 a las 10:30 hrs\n"
+            "• Ubicación: Consultorio 19 Edif Parqueaderos\n\n"
+            "EJEMPLO 2 — REPROGRAMACIÓN (Gastro Adulto Primera vez):\n"
+            "• Servicio: Gastro Adulto Primera vez\n"
+            "• Especialidad: Gastroenterología\n"
+            "• Profesional Asignado: ESPECIALISTA HUSI\n"
+            "• NUEVA FECHA CONFIRMADA: 2026-12-28 a las 14:00 hrs\n"
+            "• Cita Anterior: 2027-02-10 16:40\n"
+            "• Adelanto conseguido: 44 días antes\n"
+            "------------------------------------------------------------\n\n"
+            "Cuando ocurra un agendamiento real podrás verificarlo en:\n"
+            "https://agendatucita.husi.org.co/paciente\n"
+        )
+        email_sent = self._enviar_alerta(titulo, mensaje)
+        return {
+            "sent": True,
+            "email_sent": email_sent,
+            "recipient": self.config.notification_email,
+            "timestamp": datetime.now().isoformat()
+        }
+
 def ejecutar_sondeo(config: HusiConfig):
     """Ejecuta una iteración completa del pipeline multiagente evaluando TODAS las citas activas."""
     inicio = datetime.now()
@@ -841,6 +873,12 @@ def ejecutar_sondeo(config: HusiConfig):
 
     # FASE A: Verificar / Agendar citas NUEVAS configuradas en NEW_APPOINTMENT_TARGETS
     active_service_ids = {c.get("serviceID") for c in citas if c.get("serviceID")}
+    satisfied_groups = set()
+    for t in config.new_appointment_targets:
+        t_grp = (t.get("group") or "").strip()
+        if t_grp and t.get("serviceID") in active_service_ids:
+            satisfied_groups.add(t_grp)
+
     for target in config.new_appointment_targets:
         t_sid = target.get("serviceID")
         t_spec = target.get("specialtyID")
@@ -848,14 +886,16 @@ def ejecutar_sondeo(config: HusiConfig):
         t_att = target.get("attentionTypeID", 1)
         t_plan = target.get("planID") or patient_plan_id
         t_auto_book = target.get("autoBook", True) is True
+        t_group = (target.get("group") or "").strip()
 
-        if t_sid in active_service_ids:
+        if t_sid in active_service_ids or (t_group and t_group in satisfied_groups):
             new_appointments_evaluated.append({
                 "serviceID": t_sid,
                 "specialtyID": t_spec,
                 "name": t_name,
                 "cups": target.get("cups", ""),
                 "planID": t_plan,
+                "group": t_group,
                 "already_scheduled": True,
                 "slots_found_count": 0,
                 "general_slots_other_plans_count": 0,
@@ -863,7 +903,7 @@ def ejecutar_sondeo(config: HusiConfig):
                 "validation": {
                     "decision": "ALREADY_SCHEDULED",
                     "selected_slot": None,
-                    "reasoning": f"Ya tienes una cita activa para '{t_name}' (se vigilará en la fase de reprogramación)."
+                    "reasoning": f"Ya existe o se acaba de agendar una cita activa del grupo '{t_group or t_name}' (se evita doble agendamiento)."
                 },
                 "execution": None
             })
@@ -902,6 +942,9 @@ def ejecutar_sondeo(config: HusiConfig):
                 if ok_post:
                     is_booked = True
                     any_booked = True
+                    active_service_ids.add(t_sid)
+                    if t_group:
+                        satisfied_groups.add(t_group)
                     ejecucion_nueva = notificador.notificar_nueva_cita(
                         target=target,
                         nueva_cita=evaluacion_nueva["selected_slot"],
@@ -1241,7 +1284,7 @@ def imprimir_reporte_consola(res):
 
 def main():
     parser = argparse.ArgumentParser(description="Bot Multiagente Autónomo HUSI - Cobertura Multi-Citas")
-    parser.add_argument("--mode", type=str, default="reschedule", choices=["reschedule", "monitor", "dry-run"], help="Modo de ejecución")
+    parser.add_argument("--mode", type=str, default="reschedule", choices=["reschedule", "monitor", "dry-run", "test-email"], help="Modo de ejecución")
     parser.add_argument("--duration-hours", type=float, default=3.0, help="Duración máxima de la sesión continua en horas (ej. 3.0)")
     parser.add_argument("--summary", action="store_true", help="Imprimir resumen visual en consola")
     parser.add_argument("--daemon", action="store_true", help="Ejecutar en bucle continuo de sondeo según POLLING_INTERVAL_MINUTES")
@@ -1258,6 +1301,25 @@ def main():
     
     args = parser.parse_args()
     config = HusiConfig(args)
+
+    if config.mode == "test-email":
+        notificador = HusiNotifierAgent(config)
+        notif_res = notificador.notificar_prueba()
+        out = {
+            "success": bool(notif_res.get("email_sent")),
+            "mode": "test-email",
+            "notification": notif_res
+        }
+        step_summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+        if step_summary_file:
+            try:
+                status_line = "✅ Correo de prueba enviado exitosamente." if out["success"] else "❌ No se pudo enviar el correo SMTP (revisar SMTP_USER/SMTP_PASS/NOTIFICATION_EMAIL)."
+                with open(step_summary_file, "a", encoding="utf-8") as f:
+                    f.write(f"## 🧪 Prueba de Notificación HUSI\n\n{status_line}\n")
+            except Exception:
+                pass
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        sys.exit(0 if out["success"] else 1)
 
     validation_errors = config.validate()
     if validation_errors:
