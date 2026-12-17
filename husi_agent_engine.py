@@ -706,50 +706,66 @@ class HusiNotifierAgent:
 
     def _enviar_alerta(self, titulo, mensaje):
         # 1. Enviar correo electrónico real via SMTP si hay credenciales configuradas
-        smtp_user = os.environ.get("SMTP_USER") or os.environ.get("EMAIL_USER")
-        smtp_pass = os.environ.get("SMTP_PASS") or os.environ.get("EMAIL_PASS") or os.environ.get("EMAIL_APP_PASSWORD")
-        smtp_host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+        smtp_user = (os.environ.get("SMTP_USER") or os.environ.get("EMAIL_USER") or "").strip()
+        smtp_pass = (os.environ.get("SMTP_PASS") or os.environ.get("EMAIL_PASS") or os.environ.get("EMAIL_APP_PASSWORD") or "").strip()
+        smtp_host = os.environ.get("SMTP_HOST", "smtp.gmail.com").strip()
         smtp_port = int(os.environ.get("SMTP_PORT", "587"))
+        recipient = (self.config.notification_email or "").strip()
         email_sent = False
 
-        if smtp_user and smtp_pass and self.config.notification_email:
-            try:
-                import smtplib
-                from email.mime.multipart import MIMEMultipart
-                from email.mime.text import MIMEText
-                msg = MIMEMultipart()
-                msg['From'] = f"HUSI Bot <{smtp_user}>"
-                msg['To'] = self.config.notification_email
-                msg['Subject'] = titulo
-                msg.attach(MIMEText(mensaje, 'plain', 'utf-8'))
+        if smtp_user and smtp_pass and recipient:
+            import ssl
+            import smtplib
+            from email.mime.multipart import MIMEMultipart
+            from email.mime.text import MIMEText
 
+            msg = MIMEMultipart()
+            msg['From'] = f"HUSI Bot <{smtp_user}>"
+            msg['To'] = recipient
+            msg['Subject'] = titulo
+            msg.attach(MIMEText(mensaje, 'plain', 'utf-8'))
+            context = ssl.create_default_context()
+
+            def _try_port(port, use_ssl):
+                stage = "connect"
                 try:
-                    if smtp_port == 465:
-                        with smtplib.SMTP_SSL(smtp_host, 465, timeout=15) as server:
+                    if use_ssl:
+                        with smtplib.SMTP_SSL(smtp_host, port, timeout=15, context=context) as server:
+                            stage = "ehlo"
+                            server.ehlo()
+                            stage = "login"
                             server.login(smtp_user, smtp_pass)
+                            stage = "send"
                             server.send_message(msg)
                     else:
-                        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+                        with smtplib.SMTP(smtp_host, port, timeout=15) as server:
+                            stage = "ehlo"
                             server.ehlo()
-                            server.starttls()
+                            stage = "starttls"
+                            server.starttls(context=context)
+                            stage = "ehlo_tls"
                             server.ehlo()
+                            stage = "login"
                             server.login(smtp_user, smtp_pass)
+                            stage = "send"
                             server.send_message(msg)
-                except Exception as e_primary:
-                    if smtp_port != 465:
-                        print(f"[Notifier] Puerto {smtp_port} falló ({e_primary}); reintentando vía SMTP_SSL puerto 465...", file=sys.stderr)
-                        with smtplib.SMTP_SSL(smtp_host, 465, timeout=15) as server:
-                            server.login(smtp_user, smtp_pass)
-                            server.send_message(msg)
-                    else:
-                        raise
+                    return True
+                except Exception as e:
+                    print(f"[Notifier] Error SMTP en etapa '{stage}' (puerto {port}): {type(e).__name__}: {e}", file=sys.stderr)
+                    return False
 
-                email_sent = True
-                print(f"[Notifier] Correo SMTP enviado exitosamente a {self.config.notification_email}")
-            except Exception as e:
-                print(f"[Notifier] Advertencia: Error enviando correo SMTP: {e}", file=sys.stderr)
+            if smtp_port == 465:
+                email_sent = _try_port(465, use_ssl=True)
+            else:
+                email_sent = _try_port(smtp_port, use_ssl=False)
+                if not email_sent:
+                    email_sent = _try_port(465, use_ssl=True)
+
+            if email_sent:
+                print(f"[Notifier] Correo SMTP enviado exitosamente a {recipient}")
 
         # 2. ntfy.sh push alert (gratuita e inmediata a celular y navegador)
+        ntfy_sent = False
         try:
             req = urllib.request.Request(
                 f"https://ntfy.sh/{self.config.ntfy_topic}",
@@ -760,9 +776,12 @@ class HusiNotifierAgent:
                     "Tags": "hospital,white_check_mark"
                 }
             )
-            urllib.request.urlopen(req, timeout=5)
-        except Exception:
-            pass
+            with urllib.request.urlopen(req, timeout=8) as r:
+                if 200 <= r.status < 300:
+                    ntfy_sent = True
+                    print(f"[Notifier] Push ntfy.sh enviado exitosamente (HTTP {r.status})")
+        except Exception as e:
+            print(f"[Notifier] Aviso ntfy.sh: {e}", file=sys.stderr)
 
         return email_sent
 
