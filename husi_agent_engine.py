@@ -58,8 +58,9 @@ class HusiConfig:
         self.doc_num = (cli_args.doc_num if cli_args and cli_args.doc_num else None) or os.environ.get("HUSI_DOC_NUM", "")
         self.password = (cli_args.password if cli_args and cli_args.password else None) or os.environ.get("HUSI_PASSWORD", "")
         
-        # Modo de ejecución ('reschedule', 'monitor', 'dry-run')
+        # Modo de ejecución ('reschedule', 'monitor', 'dry-run', 'test-email')
         self.mode = (cli_args.mode if cli_args and getattr(cli_args, "mode", None) else None) or os.environ.get("HUSI_MODE", "reschedule").strip().lower()
+        self.redact_logs = bool(cli_args and getattr(cli_args, "redact_logs", False)) or os.environ.get("REDACT_LOGS", "false").strip().lower() in ("1", "true", "yes", "si")
 
         # Criterios de reprogramación (por defecto 'any' para máxima oportunidad de adelanto)
         self.preferred_time = (cli_args.time if cli_args and cli_args.time else None) or os.environ.get("PREFERENCIA_HORARIO", "any").lower() # morning, afternoon, any
@@ -762,7 +763,10 @@ class HusiNotifierAgent:
                     email_sent = _try_port(465, use_ssl=True)
 
             if email_sent:
-                print(f"[Notifier] Correo SMTP enviado exitosamente a {recipient}")
+                if self.config.redact_logs:
+                    print("[Notifier] Correo SMTP enviado exitosamente.")
+                else:
+                    print(f"[Notifier] Correo SMTP enviado exitosamente a {recipient}")
 
         # 2. ntfy.sh push alert (gratuita e inmediata a celular y navegador)
         ntfy_sent = False
@@ -847,15 +851,15 @@ class HusiNotifierAgent:
             "Tu configuración de correo SMTP en GitHub Actions funciona correctamente.\n"
             "Así es exactamente como recibirás el aviso cuando el bot agende o reprograme una cita real:\n\n"
             "------------------------------------------------------------\n"
-            "EJEMPLO 1 — NUEVA CITA (Junta Médica EII):\n"
-            "• Servicio: Junta Medica (Enfermedad Inflamatoria Intestinal) Primera Vez / Control\n"
-            "• Profesional Asignado: ANA MARIA LEGUIZAMO NARANJO\n"
+            "EJEMPLO 1 — NUEVA CITA:\n"
+            "• Servicio: Junta Médica Especializada\n"
+            "• Profesional Asignado: PROFESIONAL ESPECIALISTA HUSI\n"
             "• FECHA CONFIRMADA: 2027-01-07 a las 10:30 hrs\n"
-            "• Ubicación: Consultorio 19 Edif Parqueaderos\n\n"
-            "EJEMPLO 2 — REPROGRAMACIÓN (Gastro Adulto Primera vez):\n"
-            "• Servicio: Gastro Adulto Primera vez\n"
-            "• Especialidad: Gastroenterología\n"
-            "• Profesional Asignado: ESPECIALISTA HUSI\n"
+            "• Ubicación: Consultorio HUSI\n\n"
+            "EJEMPLO 2 — REPROGRAMACIÓN:\n"
+            "• Servicio: Consulta Especializada Primera Vez\n"
+            "• Especialidad: Especialidad Médica HUSI\n"
+            "• Profesional Asignado: PROFESIONAL ESPECIALISTA HUSI\n"
             "• NUEVA FECHA CONFIRMADA: 2026-12-28 a las 14:00 hrs\n"
             "• Cita Anterior: 2027-02-10 16:40\n"
             "• Adelanto conseguido: 44 días antes\n"
@@ -1156,18 +1160,19 @@ def ejecutar_sondeo(config: HusiConfig):
         "execution": primary_eval.get("execution")
     }
 
-def generar_reporte_markdown(res):
+def generar_reporte_markdown(res, redact=False):
     """Genera reporte enriquecido en Markdown para GitHub Actions Step Summary."""
     if not res.get("success"):
-        return f"### ❌ Error en el Sondeo HUSI\n\n**Detalle:** {res.get('error', 'Error desconocido')}"
-    
-    patient = res.get("patient", "Paciente HUSI")
+        err_detail = "Error al consultar el portal (revisar credenciales o conectividad)." if redact else res.get("error", "Error desconocido")
+        return f"### ❌ Error en el Sondeo HUSI\n\n**Detalle:** {err_detail}"
+
     timestamp = res.get("timestamp", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     total_citas = res.get("total_appointments_tracked", 0)
     total_cupos = res.get("slots_found_real_count", 0)
     rescheduled = res.get("rescheduled", False)
     booked_new = res.get("booked_new", False)
     mode = res.get("mode", "reschedule")
+    crit = res.get("criteria", {})
 
     if booked_new and rescheduled:
         status_badge = "🎉 **¡NUEVA CITA AGENDADA Y CITA REPROGRAMADA EXITOSAMENTE!**"
@@ -1178,6 +1183,56 @@ def generar_reporte_markdown(res):
     else:
         status_badge = f"✅ **Sondeo Completado (Modo `{mode}` — Citas vigentes preservadas)**"
 
+    if redact:
+        md = [
+            "## 🏥 Reporte de Monitoreo HUSI (Logs Anonimizados)\n",
+            f"{status_badge}\n",
+            "- **Paciente:** `[ANONIMIZADO]`",
+            f"- **Modo de Ejecución:** `{mode}`",
+            f"- **Fecha y Hora del Sondeo:** `{timestamp}`",
+            f"- **Objetivos de Cita Nueva Monitoreados:** `{len(res.get('new_appointments_evaluated', []))}`",
+            f"- **Citas Activas Monitoreadas:** `{total_citas}`",
+            f"- **Cupos Disponibles Detectados:** `{total_cupos}`\n",
+            "### 📋 Estado General\n",
+            "| Elemento | Cupos | Estado |",
+            "| :--- | :---: | :--- |",
+        ]
+        for idx, na in enumerate(res.get("new_appointments_evaluated", []), 1):
+            val_na = na.get("validation", {})
+            if na.get("booked"):
+                st = "🚀 **NUEVA CITA CONFIRMADA** (detalles enviados por correo privado)"
+            elif na.get("already_scheduled"):
+                st = "✅ Ya agendada / grupo cubierto"
+            elif val_na.get("dry_run_would_book"):
+                st = "🧪 Dry-run: cupo válido encontrado"
+            elif na.get("slots_found_count", 0) > 0:
+                st = "🔍 Cupos encontrados fuera de criterios"
+            else:
+                st = "⏳ Sin cupos por ahora"
+            md.append(f"| Objetivo Nuevo #{idx} | **{na.get('slots_found_count', 0)}** | {st} |")
+
+        for idx, appt in enumerate(res.get("appointments_evaluated", []), 1):
+            val = appt.get("validation", {})
+            slots_count = appt.get("slots_found_count", 0)
+            if appt.get("rescheduled"):
+                st = "🚀 **REPROGRAMADA** (detalles enviados por correo privado)"
+            elif appt.get("skipped_by_filter"):
+                st = "⏭️ Omitida por filtro"
+            elif val.get("dry_run_would_reschedule"):
+                st = "🧪 Dry-run: cupo de adelanto encontrado"
+            elif slots_count > 0:
+                st = "🔍 Cupos encontrados fuera de criterios"
+            else:
+                st = "⏳ Sin cupos por ahora"
+            md.append(f"| Cita Activa #{idx} | **{slots_count}** | {st} |")
+
+        md.append("\n### ⚙️ Criterios (Resumen Genérico)\n")
+        md.append(f"- **Horario:** `{crit.get('preferred_time', 'any')}` | **Modalidad:** `{crit.get('modality', 'presencial')}`")
+        md.append(f"- **Filtro Fecha Mínima:** `{'Activo' if crit.get('min_date') else 'Inactivo'}` | **Filtro Fecha Máxima:** `{'Activo' if crit.get('max_date') else 'Inactivo'}`")
+        md.append("\n> 🔒 **Privacidad:** Los logs públicos están anonimizados. Todos los detalles completos se envían únicamente por correo privado al confirmarse una acción.")
+        return "\n".join(md)
+
+    patient = res.get("patient", "Paciente HUSI")
     md = []
     md.append("## 🏥 Reporte de Monitoreo de Citas Médicas - HUSI\n")
     md.append(f"{status_badge}\n")
@@ -1254,10 +1309,53 @@ def generar_reporte_markdown(res):
     md.append("> 🔔 **Nota:** Solo recibirás correo electrónico si ocurre una **cita nueva agendada o reprogramación efectiva**.")
     return "\n".join(md)
 
-def imprimir_reporte_consola(res):
+def imprimir_reporte_consola(res, redact=False):
     """Imprime un resumen visual legible para la consola de GitHub Actions o terminal."""
     if not res.get("success"):
-        print(f"\n❌ ERROR EN SONDEO: {res.get('error')}\n", file=sys.stderr)
+        err_msg = "Error en sondeo (revisar credenciales o conectividad)." if redact else res.get("error")
+        print(f"\n❌ ERROR EN SONDEO: {err_msg}\n", file=sys.stderr)
+        return
+
+    if redact:
+        crit = res.get("criteria", {})
+        print("\n" + "=" * 80)
+        print(f"🏥 HUSI MONITOR (ANONIMIZADO) - MODO: {res.get('mode', 'reschedule').upper()}")
+        print("=" * 80)
+        print(f"👤 Paciente: [ANONIMIZADO] | ⏱️ {res.get('timestamp')}")
+        print(f"📊 Objetivos Nuevos: {len(res.get('new_appointments_evaluated', []))} | Citas Activas: {res.get('total_appointments_tracked', 0)} | Cupos Detectados: {res.get('slots_found_real_count', 0)}")
+        for idx, na in enumerate(res.get("new_appointments_evaluated", []), 1):
+            val_na = na.get("validation", {})
+            if na.get("booked"):
+                st = "🚀 NUEVA CITA CONFIRMADA (detalles enviados por correo privado)"
+            elif na.get("already_scheduled"):
+                st = "Ya agendada / grupo cubierto"
+            elif val_na.get("dry_run_would_book"):
+                st = "🧪 DRY-RUN: cupo válido encontrado"
+            elif na.get("slots_found_count", 0) > 0:
+                st = "Cupos detectados fuera de criterios"
+            else:
+                st = "Sin cupos por ahora"
+            print(f"   • Objetivo Nuevo #{idx}: {na.get('slots_found_count', 0)} cupo(s) -> {st}")
+        for idx, appt in enumerate(res.get("appointments_evaluated", []), 1):
+            val = appt.get("validation", {})
+            slots = appt.get("slots_found_count", 0)
+            if appt.get("rescheduled"):
+                st = "🚀 REPROGRAMADA (detalles enviados por correo privado)"
+            elif appt.get("skipped_by_filter"):
+                st = "Omitida por filtro"
+            elif val.get("dry_run_would_reschedule"):
+                st = "🧪 DRY-RUN: cupo de adelanto encontrado"
+            elif slots > 0:
+                st = "Cupos detectados fuera de criterios"
+            else:
+                st = "Sin cupos por ahora"
+            print(f"   • Cita Activa #{idx}: {slots} cupo(s) -> {st}")
+        print(f"⚙️ Criterios: Horario={crit.get('preferred_time')} | Modalidad={crit.get('modality')} | FiltroMínFecha={'Activo' if crit.get('min_date') else 'Inactivo'}")
+        if res.get("booked_new") or res.get("rescheduled"):
+            print("🎉 ESTADO FINAL: ¡ACCIÓN CONFIRMADA EN HUSI! Detalles enviados por correo privado.")
+        else:
+            print("✅ ESTADO FINAL: Sondeo exitoso. Sin cambios necesarios.")
+        print("=" * 80 + "\n")
         return
 
     print("\n" + "=" * 80)
@@ -1323,6 +1421,7 @@ def main():
     parser.add_argument("--duration-hours", type=float, default=3.0, help="Duración máxima de la sesión continua en horas (ej. 3.0)")
     parser.add_argument("--summary", action="store_true", help="Imprimir resumen visual en consola")
     parser.add_argument("--no-json", action="store_true", help="Omitir volcado JSON completo en stdout (más rápido en GitHub Actions)")
+    parser.add_argument("--redact-logs", action="store_true", help="Anonimizar datos personales y médicos en logs públicos")
     parser.add_argument("--daemon", action="store_true", help="Ejecutar en bucle continuo de sondeo según POLLING_INTERVAL_MINUTES")
     parser.add_argument("--interval", type=int, help="Intervalo de sondeo en minutos")
     parser.add_argument("--time", type=str, choices=["morning", "afternoon", "any"], help="Preferencia de horario")
@@ -1341,6 +1440,8 @@ def main():
     if config.mode == "test-email":
         notificador = HusiNotifierAgent(config)
         notif_res = notificador.notificar_prueba()
+        if config.redact_logs:
+            notif_res = {**notif_res, "recipient": "[ANONIMIZADO]"}
         out = {
             "success": bool(notif_res.get("email_sent")),
             "mode": "test-email",
@@ -1371,16 +1472,16 @@ def main():
         if step_summary_file:
             try:
                 with open(step_summary_file, "a", encoding="utf-8") as f:
-                    f.write(generar_reporte_markdown(resultado) + "\n")
+                    f.write(generar_reporte_markdown(resultado, redact=config.redact_logs) + "\n")
             except Exception as e:
                 print(f"[Aviso] No se pudo escribir en GITHUB_STEP_SUMMARY: {e}", file=sys.stderr)
 
         # Si se solicita resumen o si corre en GitHub Actions, imprimir tabla en consola
         if args.summary or os.environ.get("GITHUB_ACTIONS"):
-            imprimir_reporte_consola(resultado)
+            imprimir_reporte_consola(resultado, redact=config.redact_logs)
 
-        # Imprimir el JSON para consumidores como server.ts salvo que se pida --no-json
-        if not args.no_json:
+        # Imprimir el JSON para consumidores como server.ts salvo que se pida --no-json o --redact-logs
+        if not args.no_json and not config.redact_logs:
             print(json.dumps(resultado, indent=2, ensure_ascii=False))
     else:
         # Modo Bucle Continuo (Daemon) por bloques de tiempo (ej. 3 horas continuas)
@@ -1395,14 +1496,14 @@ def main():
         print(f"• Frecuencia: Cada {config.polling_interval_minutes} minutos exactos", flush=True)
         print(f"• Duración de la sesión: {duration_hours} horas (hasta {end_time.strftime('%Y-%m-%d %H:%M:%S')})", flush=True)
         print(f"• Portal URL: {config.base_url}", flush=True)
-        print(f"• Paciente: C.C. {config.doc_num}", flush=True)
-        print(f"• Criterios: Horario={config.preferred_time} | Doctor={config.preferred_doctor} | Modalidad={config.modality}", flush=True)
+        print(f"• Paciente: {'[ANONIMIZADO]' if config.redact_logs else f'C.C. {config.doc_num}'}", flush=True)
+        print(f"• Criterios: Horario={config.preferred_time} | Modalidad={config.modality} | LogsAnonimizados={config.redact_logs}", flush=True)
         print("=" * 80 + "\n", flush=True)
 
         iteracion = 1
         while datetime.now() < end_time:
             ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            print(f"[{ahora}] [Iteración {iteracion}] Consultando portal HUSI para todas las citas activas...", flush=True)
+            print(f"[{ahora}] [Iteración {iteracion}] Consultando portal HUSI...", flush=True)
             resultado = ejecutar_sondeo(config)
 
             # Actualizar reporte Markdown en vivo para GitHub Actions Summary
@@ -1410,14 +1511,14 @@ def main():
             if step_summary_file:
                 try:
                     with open(step_summary_file, "w", encoding="utf-8") as f:
-                        f.write(generar_reporte_markdown(resultado) + f"\n\n*Sesión en vivo iniciada a las {start_time.strftime('%H:%M:%S')}. Último chequeo: {ahora} (Iteración {iteracion})*\n")
+                        f.write(generar_reporte_markdown(resultado, redact=config.redact_logs) + f"\n\n*Sesión en vivo iniciada a las {start_time.strftime('%H:%M:%S')}. Último chequeo: {ahora} (Iteración {iteracion})*\n")
                 except Exception:
                     pass
 
-            imprimir_reporte_consola(resultado)
+            imprimir_reporte_consola(resultado, redact=config.redact_logs)
 
-            if resultado.get("rescheduled"):
-                print("🎉 ¡CITA REPROGRAMADA EXITOSAMENTE! Alerta real enviada.", flush=True)
+            if resultado.get("booked_new") or resultado.get("rescheduled"):
+                print("🎉 ¡ACCIÓN CONFIRMADA EN HUSI! Alerta privada enviada.", flush=True)
 
             remaining_secs = (end_time - datetime.now()).total_seconds()
             if remaining_secs <= interval_secs:

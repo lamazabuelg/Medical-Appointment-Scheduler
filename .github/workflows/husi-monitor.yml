@@ -1,25 +1,13 @@
-name: HUSI Continuous Appointment Monitor
+name: HUSI Continuous Appointment Monitor (3-Hour Live Sessions)
 
 on:
   schedule:
-    # Programación inteligente Colombia (UTC-5) para repo privado (<= 2.000 min/mes gratis):
-    # - Lunes a Viernes 07:00–16:50 COT (12:00–21:50 UTC): cada 10 min (horario pico HUSI)
-    - cron: '*/10 12-21 * * 1-5'
-    # - Lunes a Viernes 17:00–17:45 COT (22:00–22:45 UTC): cada 15 min
-    - cron: '*/15 22 * * 1-5'
-    # - Sábados mañana 07:00–12:45 COT (12:00–17:45 UTC): cada 15 min
-    - cron: '*/15 12-17 * * 6'
-    # - Sábados tarde 13:00–17:30 COT (18:00–22:30 UTC): cada 30 min
-    - cron: '*/30 18-22 * * 6'
-    # - Domingos 07:00–17:30 COT (12:00–22:30 UTC): cada 30 min
-    - cron: '*/30 12-22 * * 0'
-    # - Todas las noches 18:00–20:30 COT (23:00–01:30 UTC): cada 30 min
-    # - Madrugada 21:00–06:59 COT (02:00–11:59 UTC): PAUSADO (0 min)
-    - cron: '*/30 23,0,1 * * *'
+    # Red de seguridad cada 3 horas (el auto-reenganche con GH_PAT garantiza continuidad 24/7 sin depender del cron)
+    - cron: '0 */3 * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Modo de ejecución (reschedule = real, dry-run = diagnóstico, test-email = correo de muestra)'
+        description: 'Modo de ejecución (reschedule = sesión 3h cada 5 min, dry-run = pase único diagnóstico, test-email = correo de muestra)'
         required: false
         default: 'reschedule'
         type: choice
@@ -27,10 +15,15 @@ on:
           - reschedule
           - dry-run
           - test-email
-      min_date:
-        description: 'Opcional: sobreescribir FECHA_MINIMA (YYYY-MM-DD)'
+      duration_hours:
+        description: 'Duración de la sesión continua en horas (solo modo reschedule)'
         required: false
-        default: ''
+        default: '3.0'
+        type: string
+      interval:
+        description: 'Intervalo entre chequeos en minutos (solo modo reschedule)'
+        required: false
+        default: '5'
         type: string
 
 concurrency:
@@ -38,13 +31,14 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
+  actions: write
   contents: read
 
 jobs:
-  run-surveillance-check:
-    name: Sondeo HUSI en Vivo
+  run-surveillance-session:
+    name: Sesión Continua HUSI (3 Horas / Cada 5 min)
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 200
 
     steps:
       - name: Descargar repositorio
@@ -56,7 +50,10 @@ jobs:
       - name: Ejecutar sondeo HUSI
         env:
           PYTHONUNBUFFERED: "1"
+          REDACT_LOGS: "true"
           HUSI_MODE: ${{ inputs.mode || 'reschedule' }}
+          DURATION_HOURS: ${{ inputs.duration_hours || '3.0' }}
+          INTERVAL_MIN: ${{ inputs.interval || '5' }}
           HUSI_BASE_URL: ${{ vars.HUSI_BASE_URL || secrets.HUSI_BASE_URL || 'https://agendatucita.husi.org.co' }}
           HUSI_TIPO_DOC: ${{ vars.HUSI_TIPO_DOC || secrets.HUSI_TIPO_DOC || '1' }}
           HUSI_DOC_NUM: ${{ secrets.HUSI_DOC_NUM }}
@@ -65,22 +62,38 @@ jobs:
           PREFERENCIA_DOCTOR: ${{ vars.PREFERENCIA_DOCTOR || secrets.PREFERENCIA_DOCTOR || 'any' }}
           MODALIDAD: ${{ vars.MODALIDAD || secrets.MODALIDAD || 'presencial' }}
           MIN_DAYS_EARLIER: ${{ vars.MIN_DAYS_EARLIER || secrets.MIN_DAYS_EARLIER || '1' }}
-          FECHA_MINIMA: ${{ inputs.min_date || vars.FECHA_MINIMA || secrets.FECHA_MINIMA || '' }}
-          FECHA_MAXIMA: ${{ vars.FECHA_MAXIMA || secrets.FECHA_MAXIMA || '' }}
-          TARGET_SERVICE_FILTER: ${{ vars.TARGET_SERVICE_FILTER || '' }}
+          FECHA_MINIMA: ${{ secrets.FECHA_MINIMA || vars.FECHA_MINIMA || '' }}
+          FECHA_MAXIMA: ${{ secrets.FECHA_MAXIMA || vars.FECHA_MAXIMA || '' }}
+          TARGET_SERVICE_FILTER: ${{ secrets.TARGET_SERVICE_FILTER || vars.TARGET_SERVICE_FILTER || '' }}
           AUTO_BOOK_NEW_APPOINTMENTS: ${{ vars.AUTO_BOOK_NEW_APPOINTMENTS || 'false' }}
-          NEW_APPOINTMENT_TARGETS: ${{ vars.NEW_APPOINTMENT_TARGETS || '' }}
-          NEW_APPOINTMENT_MAX_DATE: ${{ vars.NEW_APPOINTMENT_MAX_DATE || '' }}
+          NEW_APPOINTMENT_TARGETS: ${{ secrets.NEW_APPOINTMENT_TARGETS || vars.NEW_APPOINTMENT_TARGETS || '' }}
+          NEW_APPOINTMENT_MAX_DATE: ${{ secrets.NEW_APPOINTMENT_MAX_DATE || vars.NEW_APPOINTMENT_MAX_DATE || '' }}
           MEDICAL_ORDER_NUMBER: ${{ secrets.MEDICAL_ORDER_NUMBER || '' }}
           MEDICAL_ORDER_DATE: ${{ secrets.MEDICAL_ORDER_DATE || '' }}
           NOTIFICATION_CHANNEL: ${{ vars.NOTIFICATION_CHANNEL || secrets.NOTIFICATION_CHANNEL || 'email' }}
           NOTIFICATION_EMAIL: ${{ secrets.NOTIFICATION_EMAIL }}
-          NTFY_TOPIC: ${{ vars.NTFY_TOPIC || secrets.NTFY_TOPIC || 'husi-citas-alertas' }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || vars.NTFY_TOPIC || 'husi-citas-alertas' }}
           SMTP_HOST: ${{ vars.SMTP_HOST || secrets.SMTP_HOST || 'smtp.gmail.com' }}
           SMTP_PORT: ${{ vars.SMTP_PORT || secrets.SMTP_PORT || '587' }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          echo "Ejecutando sondeo HUSI en modo: ${HUSI_MODE} ($(python3 --version))"
-          python3 husi_agent_engine.py --mode "${HUSI_MODE}" --summary --no-json
+          echo "Iniciando HUSI Monitor en modo: ${HUSI_MODE} ($(python3 --version)) [logs anonimizados]"
+          if [ "${HUSI_MODE}" = "reschedule" ]; then
+            python3 husi_agent_engine.py --mode reschedule --daemon --duration-hours "${DURATION_HOURS}" --interval "${INTERVAL_MIN}" --summary --no-json --redact-logs
+          else
+            python3 husi_agent_engine.py --mode "${HUSI_MODE}" --summary --no-json --redact-logs
+          fi
+
+      - name: Auto-Reenganche de la Siguiente Sesión (Garantía 24/7)
+        if: always() && (inputs.mode || 'reschedule') == 'reschedule'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -n "${{ secrets.GH_PAT }}" ]; then
+            echo "Disparando siguiente sesión continua de 3 horas vía workflow_dispatch..."
+            gh workflow run husi-monitor.yml --ref main || true
+          else
+            echo "Sesión completada. Próxima sesión vía schedule (cron: 0 */3 * * *)."
+          fi
