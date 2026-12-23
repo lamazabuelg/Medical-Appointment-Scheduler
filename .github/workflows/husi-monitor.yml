@@ -51,6 +51,7 @@ jobs:
         env:
           PYTHONUNBUFFERED: "1"
           REDACT_LOGS: "true"
+          PRIVATE_LOG_FILE: "/tmp/husi_private_log.md"
           HUSI_MODE: ${{ inputs.mode || 'reschedule' }}
           DURATION_HOURS: ${{ inputs.duration_hours || '3.0' }}
           INTERVAL_MIN: ${{ inputs.interval || '5' }}
@@ -85,6 +86,31 @@ jobs:
           else
             python3 husi_agent_engine.py --mode "${HUSI_MODE}" --summary --no-json --redact-logs
           fi
+
+      - name: Encriptar log privado (AES-256)
+        if: always()
+        env:
+          LOG_ENCRYPTION_PASSWORD: ${{ secrets.LOG_ENCRYPTION_PASSWORD }}
+        run: |
+          if [ -f /tmp/husi_private_log.md ] && [ -n "${LOG_ENCRYPTION_PASSWORD}" ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt \
+              -in /tmp/husi_private_log.md \
+              -out /tmp/husi_private_log.md.enc \
+              -pass env:LOG_ENCRYPTION_PASSWORD
+            echo "Log privado cifrado correctamente (AES-256-CBC + PBKDF2)."
+          elif [ -f /tmp/husi_private_log.md ]; then
+            echo "LOG_ENCRYPTION_PASSWORD no está configurado; omitiendo publicación del log privado."
+          fi
+          rm -f /tmp/husi_private_log.md
+
+      - name: Subir log encriptado (Artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: husi-private-log-encrypted
+          path: /tmp/husi_private_log.md.enc
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Auto-Reenganche de la Siguiente Sesión (Garantía 24/7)
         if: always() && (inputs.mode || 'reschedule') == 'reschedule'

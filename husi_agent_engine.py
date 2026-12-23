@@ -1415,6 +1415,18 @@ def imprimir_reporte_consola(res, redact=False):
         print("✅ ESTADO FINAL: Sondeo exitoso. Citas vigentes preservadas (Sin cambios necesarios).")
     print("=" * 80 + "\n")
 
+def escribir_log_privado(filepath, resultado, iteracion=None):
+    """Guarda el reporte Markdown sin anonimizar en un archivo local para cifrado posterior."""
+    if not filepath:
+        return
+    try:
+        ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        encabezado = f"---\n### Sondeo {ahora}" + (f" (Iteración {iteracion})" if iteracion is not None else "") + "\n\n"
+        with open(filepath, "a", encoding="utf-8") as f:
+            f.write(encabezado + generar_reporte_markdown(resultado, redact=False) + "\n\n")
+    except Exception as e:
+        print(f"[Aviso] No se pudo escribir el log privado: {e}", file=sys.stderr)
+
 def main():
     parser = argparse.ArgumentParser(description="Bot Multiagente Autónomo HUSI - Cobertura Multi-Citas")
     parser.add_argument("--mode", type=str, default="reschedule", choices=["reschedule", "monitor", "dry-run", "test-email"], help="Modo de ejecución")
@@ -1422,6 +1434,7 @@ def main():
     parser.add_argument("--summary", action="store_true", help="Imprimir resumen visual en consola")
     parser.add_argument("--no-json", action="store_true", help="Omitir volcado JSON completo en stdout (más rápido en GitHub Actions)")
     parser.add_argument("--redact-logs", action="store_true", help="Anonimizar datos personales y médicos en logs públicos")
+    parser.add_argument("--private-log-file", type=str, default=os.environ.get("PRIVATE_LOG_FILE", ""), help="Archivo local opcional para guardar reporte Markdown sin anonimizar")
     parser.add_argument("--daemon", action="store_true", help="Ejecutar en bucle continuo de sondeo según POLLING_INTERVAL_MINUTES")
     parser.add_argument("--interval", type=int, help="Intervalo de sondeo en minutos")
     parser.add_argument("--time", type=str, choices=["morning", "afternoon", "any"], help="Preferencia de horario")
@@ -1476,6 +1489,9 @@ def main():
             except Exception as e:
                 print(f"[Aviso] No se pudo escribir en GITHUB_STEP_SUMMARY: {e}", file=sys.stderr)
 
+        # Si se solicita log privado sin anonimizar (para cifrado posterior)
+        escribir_log_privado(args.private_log_file, resultado)
+
         # Si se solicita resumen o si corre en GitHub Actions, imprimir tabla en consola
         if args.summary or os.environ.get("GITHUB_ACTIONS"):
             imprimir_reporte_consola(resultado, redact=config.redact_logs)
@@ -1514,6 +1530,8 @@ def main():
                         f.write(generar_reporte_markdown(resultado, redact=config.redact_logs) + f"\n\n*Sesión en vivo iniciada a las {start_time.strftime('%H:%M:%S')}. Último chequeo: {ahora} (Iteración {iteracion})*\n")
                 except Exception:
                     pass
+
+            escribir_log_privado(args.private_log_file, resultado, iteracion=iteracion)
 
             imprimir_reporte_consola(resultado, redact=config.redact_logs)
 
