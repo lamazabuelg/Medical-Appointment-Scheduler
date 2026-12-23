@@ -335,8 +335,29 @@ class HusiScraperAgent:
             exclude_appt_id=cita.get("appointmentID")
         )
 
+    def _validar_respuesta_mutacion(self, resp_text):
+        """Valida que una respuesta HTTP 200 de POST/PUT /api/appointment no contenga un error lógico."""
+        txt = (resp_text or "").strip()
+        if not txt:
+            return True, ""
+        try:
+            parsed = json.loads(txt)
+        except Exception:
+            return True, ""
+        if isinstance(parsed, dict):
+            if parsed.get("success") is False or parsed.get("ok") is False:
+                return False, f"HUSI indicó fallo en la operación: {txt[:300]}"
+            for err_key in ("error", "errors", "exceptionMessage", "ExceptionMessage"):
+                err_val = parsed.get(err_key)
+                if err_val:
+                    return False, f"HUSI devolvió error ({err_key}): {txt[:300]}"
+            if parsed.get("appointmentState") == "C" or parsed.get("cancelCode"):
+                return False, f"HUSI devolvió la cita en estado cancelado: {txt[:300]}"
+        return True, ""
+
     def agendar_nueva_cita(self, target, slot, plan_id):
-        """Ejecuta el agendamiento de una nueva cita en el backend de HUSI via POST /api/appointment."""
+        """Ejecuta el agendamiento de una nueva cita en el backend de HUSI via POST /api/appointment
+        y verifica contra obtener_citas_activas() que la cita realmente quedó persistida."""
         if not self.token:
             return False, "Sin token de sesión HUSI"
         if not self.patient_id:
@@ -346,6 +367,7 @@ class HusiScraperAgent:
 
         url = f"{self.config.base_url}/api/appointment"
         raw_s = slot.get("raw") or slot
+        schedule_id = slot.get("scheduleID") or slot.get("id") or raw_s.get("scheduleID") or raw_s.get("id")
         dt_raw = slot.get("dateTime") or slot.get("start") or f"{slot.get('date')}T{slot.get('time')}:00"
         start_time = dt_raw[:16] if len(dt_raw) >= 16 else dt_raw
 
@@ -357,10 +379,13 @@ class HusiScraperAgent:
             "patientID": self.patient_id,
             "doctorID": raw_s.get("userID") or raw_s.get("doctorID"),
             "start": start_time,
+            "state": "A",
             "attentionTypeID": slot.get("attentionTypeID", target.get("attentionTypeID", 1)),
             "scheduleQty": 1,
             "isEmbedded": "1"
         }
+        if schedule_id is not None:
+            payload["scheduleID"] = schedule_id
         if raw_s.get("appointmentTypeID") is not None:
             payload["appointmentTypeID"] = raw_s.get("appointmentTypeID")
         if self.config.medical_order_number:
@@ -384,15 +409,47 @@ class HusiScraperAgent:
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 resp_text = resp.read().decode("utf-8", errors="ignore")
-                return True, f"Cita nueva confirmada en servidor HUSI: {resp_text}"
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="ignore")
             return False, f"HTTP Error {e.code} al agendar nueva cita en HUSI: {err_body}"
         except Exception as e:
             return False, f"Error al ejecutar POST de nueva cita: {str(e)}"
 
+        ok_resp, err_resp = self._validar_respuesta_mutacion(resp_text)
+        if not ok_resp:
+            return False, err_resp
+
+        # Verificación real contra el portal: confirmar que la cita apareció en Próximas (citas activas)
+        time.sleep(1.5)
+        citas_verificacion = self.obtener_citas_activas()
+        target_sid = target.get("serviceID")
+        expected_date = slot.get("date")
+        matched = None
+        for c in citas_verificacion:
+            if c.get("serviceID") == target_sid:
+                if not expected_date or c.get("date") == expected_date:
+                    matched = c
+                    break
+        if not matched:
+            for c in citas_verificacion:
+                if c.get("serviceID") == target_sid:
+                    matched = c
+                    break
+        if not matched:
+            return (
+                False,
+                f"HUSI respondió HTTP 200 pero la cita (serviceID={target_sid}) NO apareció en citas activas "
+                f"(posible rechazo silencioso o paso pendiente en portal). Respuesta: {resp_text[:300]}"
+            )
+        return (
+            True,
+            f"Cita nueva verificada en citas activas HUSI (appointmentID={matched.get('appointmentID')}, "
+            f"fecha={matched.get('date')} {matched.get('time')}): {resp_text[:300]}"
+        )
+
     def reprogramar_cita(self, cita, slot):
-        """Ejecuta la confirmación de reprogramación en el backend de HUSI via PUT /api/appointment."""
+        """Ejecuta la confirmación de reprogramación en el backend de HUSI via PUT /api/appointment
+        y verifica contra obtener_citas_activas() que el cambio de fecha/hora realmente se aplicó."""
         if not self.token:
             return False, "Sin token de sesión HUSI"
 
@@ -435,13 +492,40 @@ class HusiScraperAgent:
         )
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
-                resp_text = resp.read().decode("utf-8")
-                return True, f"Reprogramación confirmada en servidor HUSI: {resp_text}"
+                resp_text = resp.read().decode("utf-8", errors="ignore")
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="ignore")
             return False, f"HTTP Error {e.code} al reprogramar en HUSI: {err_body}"
         except Exception as e:
             return False, f"Error al ejecutar PUT de reprogramación: {str(e)}"
+
+        ok_resp, err_resp = self._validar_respuesta_mutacion(resp_text)
+        if not ok_resp:
+            return False, err_resp
+
+        # Verificación real contra el portal: confirmar que la cita cambió a la nueva fecha/hora
+        time.sleep(1.5)
+        citas_verificacion = self.obtener_citas_activas()
+        expected_date = slot.get("date")
+        expected_time = slot.get("time")
+        target_sid = cita.get("serviceID")
+        matched = None
+        for c in citas_verificacion:
+            if c.get("serviceID") == target_sid and c.get("date") == expected_date:
+                if not expected_time or c.get("time") == expected_time:
+                    matched = c
+                    break
+        if not matched:
+            return (
+                False,
+                f"HUSI respondió HTTP 200 pero la reprogramación a {expected_date} {expected_time} NO se reflejó en citas activas "
+                f"(serviceID={target_sid}). Respuesta: {resp_text[:300]}"
+            )
+        return (
+            True,
+            f"Reprogramación verificada en citas activas HUSI (appointmentID={matched.get('appointmentID')}, "
+            f"nueva fecha={matched.get('date')} {matched.get('time')}): {resp_text[:300]}"
+        )
 
 class HusiValidatorAgent:
     """Agente Validador: Aplica estrictamente los criterios de reprogramación configurados."""
@@ -991,6 +1075,10 @@ def ejecutar_sondeo(config: HusiConfig):
                     active_service_ids.add(t_sid)
                     if t_group:
                         satisfied_groups.add(t_group)
+                    evaluacion_nueva["reasoning"] += (
+                        " [Cita verificada en el portal HUSI. A partir del siguiente sondeo pasa automáticamente "
+                        "al flujo de vigilancia de reprogramación para intentar adelantarla si aparece un cupo más temprano.]"
+                    )
                     ejecucion_nueva = notificador.notificar_nueva_cita(
                         target=target,
                         nueva_cita=evaluacion_nueva["selected_slot"],
@@ -998,7 +1086,7 @@ def ejecutar_sondeo(config: HusiConfig):
                     )
                     ejecucion_nueva["confirmation_details"] = msg_post
                 else:
-                    evaluacion_nueva["reasoning"] += f" [Aviso HUSI al agendar nueva cita: {msg_post}]"
+                    evaluacion_nueva["reasoning"] += f" [NO confirmada en HUSI (no se envió correo): {msg_post}]"
             else:
                 evaluacion_nueva["dry_run_would_book"] = True
                 if config.mode != "reschedule":
