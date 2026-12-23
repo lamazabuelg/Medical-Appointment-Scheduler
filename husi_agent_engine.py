@@ -71,7 +71,7 @@ class HusiConfig:
         self.max_date = (cli_args.max_date if cli_args and getattr(cli_args, "max_date", None) else None) or os.environ.get("FECHA_MAXIMA", "").strip()
 
         # Filtro opcional de servicios activos a monitorear/reprogramar (vacío = todas las citas activas)
-        raw_filter = os.environ.get("TARGET_SERVICE_FILTER", "").strip()
+        raw_filter = os.environ.get("TARGET_SERVICE_FILTER", "").lstrip("\ufeff").strip()
         self.target_service_filter = [s.strip().lower() for s in raw_filter.split(",") if s.strip()]
 
         # Agendamiento opcional de citas nuevas (ej. servicios con orden pendiente)
@@ -80,7 +80,7 @@ class HusiConfig:
         self.medical_order_number = os.environ.get("MEDICAL_ORDER_NUMBER", "").strip()
         self.medical_order_date = os.environ.get("MEDICAL_ORDER_DATE", "").strip()
         self.new_appointment_targets = []
-        raw_targets = os.environ.get("NEW_APPOINTMENT_TARGETS", "").strip()
+        raw_targets = os.environ.get("NEW_APPOINTMENT_TARGETS", "").lstrip("\ufeff").strip()
         if raw_targets:
             try:
                 parsed_targets = json.loads(raw_targets)
