@@ -26,7 +26,12 @@ import json
 import argparse
 import urllib.request
 import urllib.parse
+import unicodedata
 from datetime import datetime, timedelta
+
+def _norm_text(s):
+    """Normaliza texto a minúsculas sin tildes para comparación de filtros."""
+    return "".join(c for c in unicodedata.normalize("NFKD", str(s or "")) if not unicodedata.combining(c)).lower()
 
 def load_env_file(filepath=".env"):
     """Cargador nativo de archivo .env sin dependencias externas."""
@@ -72,7 +77,9 @@ class HusiConfig:
 
         # Filtro opcional de servicios activos a monitorear/reprogramar (vacío = todas las citas activas)
         raw_filter = os.environ.get("TARGET_SERVICE_FILTER", "").lstrip("\ufeff").strip()
-        self.target_service_filter = [s.strip().lower() for s in raw_filter.split(",") if s.strip()]
+        self.target_service_filter = [_norm_text(s.strip()) for s in raw_filter.split(",") if s.strip()]
+        raw_exclude = os.environ.get("EXCLUDE_SERVICE_FILTER", "").lstrip("\ufeff").strip()
+        self.exclude_service_filter = [_norm_text(s.strip()) for s in raw_exclude.split(",") if s.strip()]
 
         # Agendamiento opcional de citas nuevas (ej. servicios con orden pendiente)
         self.auto_book_new_appointments = os.environ.get("AUTO_BOOK_NEW_APPOINTMENTS", "false").strip().lower() in ("1", "true", "yes", "si")
@@ -1014,10 +1021,17 @@ def ejecutar_sondeo(config: HusiConfig):
             "execution": ejecucion_nueva
         })
 
-    # FASE B: Procesar citas activas existentes (respetando TARGET_SERVICE_FILTER si está configurado)
+    # FASE B: Procesar citas activas existentes (respetando EXCLUDE_SERVICE_FILTER y TARGET_SERVICE_FILTER)
     for cita in citas:
-        combined_label = f"{cita.get('service') or ''} {cita.get('specialty') or ''}".lower()
-        if config.target_service_filter and not any(f in combined_label for f in config.target_service_filter):
+        combined_label = _norm_text(f"{cita.get('service') or ''} {cita.get('specialty') or ''}")
+        excluded = bool(config.exclude_service_filter and any(f in combined_label for f in config.exclude_service_filter))
+        not_included = bool(config.target_service_filter and not any(f in combined_label for f in config.target_service_filter))
+        if excluded or not_included:
+            skip_reason = (
+                f"Excluida por EXCLUDE_SERVICE_FILTER ({', '.join(config.exclude_service_filter)})."
+                if excluded
+                else f"Omitida por TARGET_SERVICE_FILTER ({', '.join(config.target_service_filter)})."
+            )
             appointments_evaluated.append({
                 "appointmentID": cita.get("appointmentID"),
                 "code": cita.get("code"),
@@ -1036,7 +1050,7 @@ def ejecutar_sondeo(config: HusiConfig):
                 "validation": {
                     "decision": "SKIPPED_BY_FILTER",
                     "selected_slot": None,
-                    "reasoning": f"Omitida por TARGET_SERVICE_FILTER ({', '.join(config.target_service_filter)}).",
+                    "reasoning": skip_reason,
                     "meets_all_criteria": False,
                     "slots_checked_count": 0
                 },
